@@ -191,8 +191,7 @@ textarea {
 .play {
   padding: 28px 0;
 }
-.error-banner,
-.death-banner {
+.error-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;

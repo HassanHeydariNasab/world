@@ -331,7 +331,117 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
     },
   );
   await t.test(
-    'mutual final-health attacks release all inventories once and retain dead occupancy',
+    'HTTP attacks validate reach, drop an absent victim inventory, and respawn without victim commands',
+    async () => {
+      const a = await fixture('Attacker'),
+        b = await fixture('Absent victim');
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 90, 0);
+      await place(b, x + 1, 1, 1, 9);
+      const doc = await actions.createDocument(world, b, { content: 'loot remains readable سند' });
+      const headers = {
+        'content-type': 'application/json',
+        authorization: `Bearer ${a.token}`,
+        'x-player-id': a.id,
+      };
+      server = createHealthServer(async () => {}, world);
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert(address && typeof address !== 'string');
+      const base = `http://127.0.0.1:${address.port}`;
+      const post = (path: string, body: unknown) =>
+        fetch(base + path, { method: 'POST', headers, body: JSON.stringify(body) });
+      try {
+        for (const targetId of [a.id, b.id]) {
+          const before = await snapshot();
+          const rejected = await post('/attack', { targetId });
+          assert.equal(rejected.status, 409);
+          assert.equal((await rejected.json()).error, 'out_of_reach');
+          assert.deepEqual(await snapshot(), before);
+        }
+        await place(b, x + 1, 0, 1, 9);
+        const before = await snapshot();
+        const attacked = await post('/attack', { targetId: b.id });
+        assert.equal(attacked.status, 200);
+        const result = await attacked.json();
+        assert.equal(result.player.health, 89);
+        assert.equal(result.target.id, b.id);
+        assert.equal(result.target.health, 100);
+        assert.equal(result.target.food, 0);
+        assert(
+          Math.abs(result.target.position.x - (x + 1)) + Math.abs(result.target.position.y) >= 20,
+        );
+        const victim = await actions.getPlayer(world, b);
+        assert.deepEqual(victim.documents, []);
+        assert.deepEqual(victim.player.position, result.target.position);
+        assert.equal(await store.hGet(`g:${x + 1},0`, 'playerId'), null);
+        const added = Object.entries(await snapshot()).filter(
+          ([key]) => key.startsWith('g:') && !(key in before),
+        );
+        assert.equal(added.filter(([, value]) => (value as any).food === '9').length, 1);
+        const docs = added.filter(([, value]) => (value as any).contentId === doc.id);
+        assert.equal(docs.length, 1);
+        const [gx, gy] = docs[0]![0].slice(2).split(',').map(Number) as [number, number];
+        await place(a, gx - 1, gy, 90, 0);
+        const picked = await post('/move', { from: { x: gx - 1, y: gy }, dx: 1, dy: 0 });
+        assert.equal(picked.status, 200);
+        assert.equal((await picked.json()).documentId, doc.id);
+        const read = await post('/documents/read', { id: doc.id });
+        assert.equal(read.status, 200);
+        assert.equal((await read.json()).content, 'loot remains readable سند');
+        assert.equal((await post('/respawn', {})).status, 404);
+      } finally {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+        server = undefined;
+      }
+    },
+  );
+  await t.test(
+    'an attacker spending their last health still damages the target before automatically respawning',
+    async () => {
+      const a = await fixture(),
+        b = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 1, 6);
+      await place(b, x + 1, 0, 5, 4);
+      const doc = await actions.createDocument(world, a, { content: 'last attack' });
+      const kept = await actions.createDocument(world, b, { content: 'survivor' });
+      const attack = await actions.attackPlayer(world, a, { targetId: b.id });
+      assert.equal(attack.player.health, 100);
+      assert.equal(attack.player.food, 0);
+      assert.equal(attack.target.health, 4);
+      assert.equal(attack.target.food, 4);
+      assert.deepEqual(attack.target.position, { x: x + 1, y: 0 });
+      assert.deepEqual((await actions.getPlayer(world, a)).documents, []);
+      assert.deepEqual((await actions.getPlayer(world, b)).documents, [kept.id]);
+      const drops = [];
+      for (const key of await store.keys('g:*'))
+        if ((await store.hGet(key, 'contentId')) === doc.id) drops.push(key);
+      assert.equal(drops.length, 1);
+      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), null);
+    },
+  );
+  await t.test(
+    'sign-in automatically recovers a dead Player saved by an earlier version',
+    async () => {
+      const a = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 0, 0);
+      const session = await actions.createSession(world, a.id);
+      const current = await actions.getPlayer(world, { id: a.id, token: session.token });
+      assert.equal(current.player.id, a.id);
+      assert.equal(current.player.health, 100);
+      assert.equal(current.player.food, 0);
+      assert(Math.abs(current.player.position.x - x) + Math.abs(current.player.position.y) >= 20);
+      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), null);
+    },
+  );
+  await t.test(
+    'mutual final-health attacks drop both inventories once and automatically respawn both players',
     async () => {
       const a = await fixture(),
         b = await fixture();
@@ -340,40 +450,71 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       await place(a, x, 0, 1, 8);
       await place(b, x + 1, 0, 1, 7);
       await pile(x, 0, 5);
-      const doc = await actions.createDocument(world, a, { content: 'money' });
-      const before = await store.hGet('meta', 'totalFood');
+      const docs = [
+        await actions.createDocument(world, a, { content: 'money' }),
+        await actions.createDocument(world, a, { content: 'second paper' }),
+        await actions.createDocument(world, b, { content: 'other inventory' }),
+      ];
+      const before = await snapshot();
       const attack = await actions.attackPlayer(world, a, { targetId: b.id });
-      assert.equal(attack.player.health, 0);
-      assert.equal(attack.target.health, 0);
-      assert.equal((await actions.getPlayer(world, a)).player.food, 0);
-      assert.deepEqual((await actions.getPlayer(world, a)).documents, []);
-      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), a.id);
+      for (const [actor, player, oldX] of [
+        [a, attack.player, x],
+        [b, attack.target, x + 1],
+      ] as const) {
+        assert.equal(player.id, actor.id);
+        assert.equal(player.health, 100);
+        assert.equal(player.food, 0);
+        const current = await actions.getPlayer(world, actor);
+        assert.deepEqual(current.player.position, player.position);
+        assert.deepEqual(current.documents, []);
+        assert(Math.abs(player.position.x - oldX) + Math.abs(player.position.y) >= 20);
+        assert.equal(await store.hGet(`g:${oldX},0`, 'playerId'), null);
+        assert.equal(
+          await store.hGet(`g:${player.position.x},${player.position.y}`, 'playerId'),
+          actor.id,
+        );
+        assert(
+          (await actions.getNearbyWorld(world, actor, 8)).tiles.some(
+            (tile: any) => tile.item?.food > 0,
+          ),
+        );
+      }
       assert.equal(await store.hGet(`g:${x},0`, 'food'), '5');
-      assert.equal(await store.hGet('meta', 'totalFood'), before);
-      const visitor = await fixture();
-      await place(visitor, x, -1, 90, 0);
-      const blocked = await snapshot();
-      await rejects(
-        actions.movePlayer(world, visitor, { from: { x, y: -1 }, dx: 0, dy: 1 }),
-        'occupied',
+      const added = Object.entries(await snapshot()).filter(
+        ([key]) => key.startsWith('g:') && !(key in before),
       );
-      assert.deepEqual(await snapshot(), blocked);
-      const matching = [];
-      for (const key of await store.keys('g:*'))
-        if ((await store.hGet(key, 'contentId')) === doc.id) matching.push(key);
-      assert.equal(matching.length, 1);
-      await rejects(actions.attackPlayer(world, a, { targetId: b.id }), 'dead');
-      const respawn = await actions.respawnPlayer(world, a);
-      assert.equal(respawn.player.id, a.id);
-      assert.equal(respawn.player.health, 100);
-      assert.equal(respawn.player.food, 0);
-      assert(Math.abs(respawn.player.position.x - x) + Math.abs(respawn.player.position.y) >= 20);
-      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), null);
-      assert.equal(await store.hGet(`g:${x},0`, 'food'), '5');
+      const food = added
+        .map(([, value]) => Number((value as any).food ?? 0))
+        .filter(Boolean)
+        .sort((a, b) => a - b);
+      assert.deepEqual(
+        food.filter((amount) => amount !== 20),
+        [7, 8],
+      );
+      assert.equal(
+        Number(await store.hGet('meta', 'totalFood')),
+        Number((before.meta as any).totalFood) + food.filter((amount) => amount === 20).length * 20,
+      );
+      for (const doc of docs) {
+        const locations = added.filter(([, value]) => (value as any).contentId === doc.id);
+        assert.equal(locations.length, 1);
+        assert.equal(await store.hGet('docrefs', doc.id), doc.contentRef);
+      }
+      const after = await snapshot();
+      await rejects(actions.attackPlayer(world, a, { targetId: b.id }), 'out_of_reach');
       await rejects(
         actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 }),
         'stale_position',
       );
+      assert.deepEqual(await snapshot(), after);
+      const visitor = await fixture();
+      await place(visitor, x, -1, 90, 0);
+      const entered = await actions.movePlayer(world, visitor, {
+        from: { x, y: -1 },
+        dx: 0,
+        dy: 1,
+      });
+      assert.equal(entered.collected, 5);
     },
   );
   await t.test(
@@ -399,10 +540,10 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           await attack();
           await move();
           assert.equal((await actions.getPlayer(world, attacker)).player.health, 4);
-          assert.equal((await actions.getPlayer(world, traveler)).player.health, 0);
+          assert.equal((await actions.getPlayer(world, traveler)).player.health, 100);
           assert.equal((await actions.getPlayer(world, traveler)).player.food, 0);
         }
-        assert.equal(await store.hGet('meta', 'totalFood'), before);
+        assert([0, 20].includes(Number(await store.hGet('meta', 'totalFood')) - Number(before))); // Spawn supply may add 20 food.
       }
     },
   );
@@ -418,10 +559,10 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       const move = await actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 });
       assert.equal(move.collected, 3);
       assert.equal(move.remainder, 5);
-      assert.equal(move.player.health, 0);
+      assert.equal(move.player.health, 100);
       assert.equal(move.player.food, 0);
       assert.equal(await store.hGet(`g:${x + 1},0`, 'food'), '5');
-      assert.equal(await store.hGet('meta', 'totalFood'), before);
+      assert([0, 20].includes(Number(await store.hGet('meta', 'totalFood')) - Number(before))); // Spawn supply may add 20 food.
       assert(
         (
           await Promise.all((await store.keys('g:*')).map((key) => store.hGet(key, 'food')))
@@ -444,11 +585,11 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           let result: any;
           for (let hit = 0; hit < 10 / attackers; hit++)
             result = await actions.attackPlayer(world, actor, { targetId: target.id });
-          assert.equal(result.player.health, 10 - 10 / attackers);
+          assert.equal(result.player.health, attackers === 1 ? 100 : 10 - 10 / attackers);
           // Fixture relocation isolates attack costs from travel costs in the arithmetic example.
           if (attackers > 1) await place(actor, x + 10 + i * 2, 0, result.player.health);
         }
-        assert.equal((await actions.getPlayer(world, target)).player.health, 0);
+        assert.equal((await actions.getPlayer(world, target)).player.health, 100);
       }
     },
   );
@@ -519,7 +660,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           dx: 1,
           dy: 0,
         });
-        assert.equal(death.player.health, 0);
+        assert.equal(death.player.health, 100);
         assert.equal(death.player.food, 0);
         const extent = await isolated.hGetAll('meta');
         assert(
@@ -528,7 +669,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
             Number(extent.minY) < -40 ||
             Number(extent.maxY) > 40,
         );
-        assert.equal(Number(extent.totalFood), 81 * 81 + 5);
+        assert([0, 20].includes(Number(extent.totalFood) - (81 * 81 + 5)));
         assert.equal((await auditWorld(sql!, isolated)).players, 1);
       } finally {
         isolated.destroy();
@@ -563,6 +704,25 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       );
       assert.deepEqual(await snapshot(), before);
       await store.del(`g:${x + 1},0`);
+      const b = await fixture();
+      await place(a, x, 0, 1, 8);
+      await place(b, x + 1, 0, 1, 7);
+      await actions.createDocument(world, a, { content: 'rollback paper' });
+      before = await snapshot();
+      for (const failAfter of [1, 3, 6]) {
+        const raw = await store.eval(worldScript, {
+          arguments: [
+            JSON.stringify({
+              playerId: a.id,
+              token: a.token,
+              command: { type: 'attack', targetId: b.id },
+              failAfter,
+            }),
+          ],
+        });
+        assert.equal(JSON.parse(String(raw)).error, 'store_failure');
+        assert.deepEqual(await snapshot(), before);
+      }
     },
   );
   await t.test(
@@ -1098,6 +1258,31 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
             message.type === 'state' &&
             message.view.tiles.some((tile: any) => tile.player?.name === 'Changed outside socket'),
         );
+
+        await place(a, x, x, 90, 5);
+        await place(b, x + 1, x, 1, 7);
+        const loot = await actions.createDocument(world, b, { content: 'death over socket' });
+        const attacked = await first.command('attack', { targetId: b.id });
+        assert.equal(attacked.result.player.health, 89);
+        assert.equal(attacked.result.target.id, b.id);
+        assert.equal(attacked.result.target.health, 100);
+        assert.equal(attacked.result.target.food, 0);
+        const respawned = await second.waitFor(
+          (message) => message.type === 'state' && message.current.player.health === 100,
+        );
+        assert.deepEqual(respawned.current.documents, []);
+        assert.deepEqual(respawned.current.player.position, attacked.result.target.position);
+        await first.waitFor(
+          (message) =>
+            message.type === 'state' &&
+            message.current.player.health === 89 &&
+            !message.view.tiles.some((tile: any) => tile.player?.id === b.id),
+        );
+        assert.equal(await store.sIsMember(`pd:${b.id}`, loot.id), 0);
+        const dropped = [];
+        for (const key of await store.keys('g:*'))
+          if ((await store.hGet(key, 'contentId')) === loot.id) dropped.push(key);
+        assert.equal(dropped.length, 1);
         const ended = once(second.ws, 'close');
         await actions.createSession(world, b.id);
         assert.equal((await ended)[0], 4001);

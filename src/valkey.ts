@@ -28,7 +28,6 @@ const statuses: Record<string, number> = {
   not_carried: 403,
   not_found: 404,
   dead: 409,
-  not_dead: 409,
   occupied: 409,
   stale_position: 409,
   stale_document: 409,

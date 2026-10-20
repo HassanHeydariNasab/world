@@ -122,9 +122,6 @@ export function renamePlayer(stores: Stores, actor: Actor, value: unknown) {
   const input = renameInputSchema.parse(value);
   return mutateWorld(stores, actor, { type: 'rename', ...input });
 }
-export function respawnPlayer(stores: Stores, actor: Actor) {
-  return mutateWorld(stores, actor, { type: 'respawn' });
-}
 export function logout(stores: Stores, actor: Actor) {
   return mutateWorld(stores, actor, { type: 'logout' });
 }

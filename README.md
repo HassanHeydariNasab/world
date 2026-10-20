@@ -48,7 +48,7 @@ npm run dev
 npm run dev:web
 ```
 
-Open [the frontend](http://127.0.0.1:5173). Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents, renaming and respawning use the existing authoritative world functions.
+Open [the frontend](http://127.0.0.1:5173). Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents and renaming use the existing authoritative world functions. Death drops carried food and documents, then automatically respawns the same Player at 100 health with empty inventory, even with the client closed. No respawn button or command is needed.
 
 The browser connects directly to the world server for authentication, WebSockets and avatar media. SvelteKit serves the interface and has no API routes or WebSocket proxy. `VITE_WORLD_SERVER_URL` defaults to `http://127.0.0.1:3000`; set it in `frontend/.env` before building to change the public server address. Set `FRONTEND_ORIGIN` on the world server to the frontend's exact origin (default `http://127.0.0.1:5173`); the server allows credentialed CORS and WebSocket upgrades only from that browser origin. Headless clients continue to use their existing authorization headers.
 
@@ -56,7 +56,7 @@ The Avatar button uploads JPEG, PNG or WebP images up to 2 MiB. The API validate
 
 All gameplay commands and document reads travel over the socket. The server pushes the player's state and 8-tile local view after world mutations, only sending a subscription when its snapshot changes. There is no browser polling or manual refresh. The current single-process API publishes changes from its HTTP/WS actions and food supply; external direct store writes and mutations in other API processes are not subscription sources. Every change currently rechecks active views; spatial fanout and cross-process pub/sub are deferred until needed for measured load.
 
-The client reconnects and receives a fresh snapshot after a lost connection; it never replays pending commands. Lost mutation responses are reported as uncertain, so inspect position/inventory before repeating an action. Unsaved document text survives pushed state updates and conflicts while alive. Death clears the draft and closes the editor and its confirmation. Closing/reloading the page prompts before discarding unsaved text; drafts are not persisted after closing it. Copies use the saved document version.
+The client reconnects and receives a fresh snapshot after a lost connection; it never replays pending commands. Lost mutation responses are reported as uncertain, so inspect position/inventory before repeating an action. Unsaved document text survives pushed state updates and conflicts while alive. Automatic respawn clears the draft and closes the editor and its confirmation. Closing/reloading the page prompts before discarding unsaved text; drafts are not persisted after closing it. Copies use the saved document version.
 
 ```sh
 npm run check:web
@@ -115,7 +115,6 @@ POST bodies contain the fields below, without a `type` field. The CLI still acce
 | `POST /drop-food`        | Positive integer `amount`; drops only what fits                  | `dropFood`       |
 | `POST /attack`           | Adjacent living `targetId`; both participants lose one health    | `attack`         |
 | `POST /rename`           | Arbitrary `name`                                                 | `rename`         |
-| `POST /respawn`          | `{}`                                                             | `respawn`        |
 | `POST /auth/logout`      | `{}`                                                             | `logout`         |
 | `POST /documents/create` | Arbitrary `content`, including empty text                        | `documentCreate` |
 | `POST /documents/read`   | Carried document `id`                                            | `documentRead`   |

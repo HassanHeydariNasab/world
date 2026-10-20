@@ -67,7 +67,7 @@ const messages: Record<string, string> = {
   stale_document:
     'This document changed. Your draft is safe; reload the paper before editing again.',
   not_carried: 'You are no longer carrying that document.',
-  dead: 'Your player has died. Respawn to continue.',
+  dead: 'Your player has died. Refresh your state to continue.',
   out_of_reach: 'Move next to a living player to attack.',
   maintenance: 'The world is under maintenance. Please try again shortly.',
   auth_busy: 'Sign-in is busy. Please try again shortly.',

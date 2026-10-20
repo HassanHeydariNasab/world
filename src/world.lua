@@ -194,23 +194,6 @@ local function supply(budget)
     meta.totalFood = str(int(meta.totalFood, 0) + made)
     return made
 end
-local function death(id)
-    -- shortcut: releasing an unbounded inventory blocks the primary; measure/redesign before MMO-scale inventories.
-    local p = readPlayer(id)
-    if int(p.health) ~= 0 then return end
-    local x, y = int(p.x), int(p.y)
-    local food = int(p.food, 0, cap)
-    if food > 0 then
-        local gx, gy = remote(x, y)
-        ground(gx, gy).food = str(food)
-        p.food = '0'
-    end
-    for _, paper in ipairs(papers(id)) do
-        local gx, gy = remote(x, y)
-        ground(gx, gy).contentId = paper
-        members('pd:' .. id)[paper] = nil
-    end
-end
 local function spawn(id, name, token, old)
     local ox, oy
     if old then
@@ -233,6 +216,25 @@ local function spawn(id, name, token, old)
     p.x = str(x); p.y = str(y); p.health = '100'; p.food = '0'
     ground(x, y).playerId = id
     spawnFood(x, y)
+end
+
+local function death(id)
+    -- shortcut: releasing an unbounded inventory blocks the primary; measure/redesign before MMO-scale inventories.
+    local p = readPlayer(id)
+    if int(p.health) ~= 0 then return end
+    local x, y = int(p.x), int(p.y)
+    local food = int(p.food, 0, cap)
+    if food > 0 then
+        local gx, gy = remote(x, y)
+        ground(gx, gy).food = str(food)
+        p.food = '0'
+    end
+    for _, paper in ipairs(papers(id)) do
+        local gx, gy = remote(x, y)
+        ground(gx, gy).contentId = paper
+        members('pd:' .. id)[paper] = nil
+    end
+    spawn(id, p.name, p.token, p)
 end
 
 local function run()
@@ -276,6 +278,7 @@ local function run()
             spawn(id, a.name, a.token, nil)
         else
             readPlayer(id); existing.token = a.token
+            death(id)
         end
         return { player = publicPlayer(id), documents = papers(id) }
     end
@@ -308,12 +311,6 @@ local function run()
     end
     if a.type == 'logout' then
         p.token = ''; return { loggedOut = true }
-    end
-    if a.type == 'respawn' then
-        if int(p.health) ~= 0 then fail('not_dead') end
-        if int(p.food) ~= 0 or next(allMembers('pd:' .. id)) then fail('invalid_state') end
-        spawn(id, p.name, p.token, p)
-        return { player = publicPlayer(id), documents = papers(id) }
     end
     if int(p.health) <= 0 then fail('dead') end
     local result = {}

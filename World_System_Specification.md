@@ -32,7 +32,7 @@ This specification distinguishes:
 | G12 | Each attack costs the attacker one health and removes one health from the cardinally adjacent target without moving either player. Both deductions occur before death resolution. Health never falls below 0.                                                                                                           |
 | G13 | Combat has no levels, damage upgrades, or player classes. The current direction has no gameplay attack cooldown or attack quota.                                                                                                                                                                                        |
 | G14 | At zero health, the player dies and their carried food and documents fall onto available ground tiles for others to collect.                                                                                                                                                                                            |
-| G15 | Death leads to respawning far from the previous location and existing population centers. Returning costs travel time and health.                                                                                                                                                                                       |
+| G15 | Death automatically respawns the Player far from the previous location and existing population centers after releasing inventory in the same atomic operation. Returning costs travel time and health.                                                                                                                  |
 | G16 | A player remains in the world with their health, position, and inventory when no commands are being submitted. They remain attackable and take no automatic defensive actions.                                                                                                                                          |
 | G17 | There is no online or offline gameplay state. A single-session token authenticates commands; it does not determine world presence or attackability.                                                                                                                                                                     |
 | G18 | Institutions have no special engine authority. A country, bank, army, profession, passport, or currency exists through player recognition and enforcement. They are all organic!                                                                                                                                        |
@@ -91,7 +91,7 @@ Carried documents remain Items with playerId set and position null. They occupy 
 
 Only Player.position and non-null Item.position represent occupied positions. There are no empty-position records, separate tile entities, or fertility entities.
 
-Player positions are unique among Players, and ground Item positions are unique among ground Items. Two Players or two ground Items cannot share a tile. A Player may share a tile with remaining food or a dropped food/document Item. Sharing a position never makes the Item carried or triggers collection. Each tile has one ground-Item slot; a food Item also has a configurable quantity capacity. A Player with health 0 occupies its position until respawn. Retain absent living Players and dead Players awaiting respawn; do not automatically delete them.
+Player positions are unique among Players, and ground Item positions are unique among ground Items. Two Players or two ground Items cannot share a tile. A Player may share a tile with remaining food or a dropped food/document Item. Sharing a position never makes the Item carried or triggers collection. Each tile has one ground-Item slot; a food Item also has a configurable quantity capacity. Health 0 is transient during death resolution: release inventory, free the old position, and automatically respawn the same Player before committing. Retain absent Players; do not automatically delete them.
 
 World extent grows with total retained Player count and the configured target tiles per Player, including Players without clients. The world is sparse and can expand for placement; there is no fixed full-world failure condition. All gameplay quantities and coordinates use integers.
 
@@ -104,7 +104,7 @@ Clients submit intentions authenticated by Player.token. The simulation validate
 For each voluntary command:
 
 1. Validate structure and the actor's current session token.
-2. Require positive health, except for the selected respawn operation.
+2. Require positive health for voluntary gameplay actions.
 3. Read authoritative state and validate the requested action.
 4. Apply all effects and immediate death consequences in one store-level atomic operation under the selected failure/durability contract.
 5. Durably commit, acknowledge the result, and publish public changes.
@@ -202,22 +202,23 @@ No additional line-of-sight mechanic is needed for cardinal adjacency in this mo
 
 When health changes from positive to 0, release carried food and documents in the same transaction:
 
-1. Keep Player.health at 0 and prevent voluntary actions other than the selected respawn operation.
+1. Resolve death immediately when Player.health reaches 0; do not wait for a client request.
 2. Convert positive Player.food into ground food and set Player.food to 0.
 3. Clear each carried document's playerId and assign a ground position.
 4. Place each resulting Item on a distinct empty tile.
+5. Automatically respawn the same Player with 100 health, no carried food/documents, and the current token, freeing the death tile in the same atomic operation.
 
 Existing ground food/documents remain unchanged. For released inventory, randomly choose moderately distant positions using the expanding placement algorithm in section 10; retry on conflicts. Reserve distinct empty positions for every released Item before committing, including both inventories in mutual death. Initial carried-food capacity is below ground-pile capacity, so released food fits in one Item.
 
 There is no fixed full-world rejection branch: enlarge the sampling area and world extent when needed and keep trying. This conserves inventory without overwriting Items, stacking Players, or deleting overflow. Placement may expand far enough to accommodate any finite inventory.
 
-Death release runs once on the transition to 0. Afterwards, Player.food is 0 and no documents remain carried by that player, so repeated processing cannot duplicate the inventory. No separate life or corpse entity is needed.
+Death release runs once on the transition to 0. Afterwards, the Player has respawned with 100 health, Player.food is 0, and no documents remain carried by that player, so repeated processing cannot duplicate the inventory. No separate life or corpse entity is needed.
 
 ### Absence and sessions
 
-Closing a client leaves the same Player in place with unchanged health, food, and documents. The player remains attackable, with no automatic movement, collection, eating, or defense.
+Closing a client leaves the same Player in place with unchanged health, food, and documents. The player remains attackable, with no automatic voluntary movement, collection, eating, or defense. Death still drops inventory and respawns the Player automatically while the client is closed.
 
-The current token controls the same Player record. Issuing a replacement invalidates the previous token without changing world presence. Loading a player again returns persisted state, including a death during absence.
+The current token controls the same Player record. Issuing a replacement invalidates the previous token without changing world presence. Loading a player again returns persisted state, including the new position and empty inventory after death and automatic respawn during absence.
 
 ### Remote respawn
 
@@ -225,7 +226,7 @@ Respawn updates the same Player UUID at an empty location far from the death pos
 
 Initial spawn and respawn use the same randomized placement algorithm as death-drop placement, described in section 10. Use all retained Players when measuring separation, independent of running clients. Retry conflicting candidates and expand rather than returning a no-space failure. Keep reachable food available under the explicit spawn-supply rule.
 
-Initial defaults: the dead Player requests respawn with their current token, without a fee or waiting period. Atomically update the same UUID to 100 health and zero carried food at the selected position; retain the current token and reject stale source-position requests at atomic execution. Initial spawn uses the same health, food, and location rules. Retain dead Players until they respawn; no separate corpse entity or automatic inactive-player cleanup is introduced.
+Respawn runs automatically as part of death resolution, without a fee, waiting period, manual command, or running client. Atomically update the same UUID to 100 health and zero carried food at the selected position; retain the current token and reject stale source-position requests at atomic execution. Initial spawn uses the same health, food, and location rules. No separate corpse entity or automatic inactive-player cleanup is introduced. Signing in also automatically respawns a dead Player saved by an earlier version.
 
 ## 7 Economy and social behavior
 
@@ -267,7 +268,7 @@ SQL world_storage and Valkey meta.authorityId carry one matching storage identit
 
 Use transactions and enforce position uniqueness separately among Players and among ground Items. A Player and ground food, including their own dropped food, may persist at the same position regardless of free storage; a dropped document may also persist beneath its Player. Save movement, movement health cost, carried food, and destination pickup together. Save partial food/document drops and retained inventory atomically with no position change. Recovery preserves these states without triggering pickup, moving the player back, or deleting ground Items.
 
-Acknowledge successful execution only after durable commit. Crash recovery preserves food, document custody, death drops, occupancy, and health without duplication or revival. No online state, eating allowance, or pending farm action needs recovery. There is no application command queue to recover; interrupted or unacknowledged requests require state resynchronization. Replenishment resumes normally after downtime without replaying missed intervals.
+Acknowledge successful execution only after durable commit. Crash recovery preserves food, document custody, death drops, occupancy, and the atomically committed respawn without duplication. No online state, eating allowance, or pending farm action needs recovery. There is no application command queue to recover; interrupted or unacknowledged requests require state resynchronization. Replenishment resumes normally after downtime without replaying missed intervals.
 
 Start with one authoritative world process and a transaction-capable store. Event sourcing, distributed services, and persistent command receipts are not required. Storage/runtime recommendation remains in section 11.
 
@@ -290,7 +291,7 @@ Start with one authoritative world process and a transaction-capable store. Even
 | Collection trigger                                 | Immediately before entering an Item's tile in a valid move; no collection from merely standing there.                                 |
 | Voluntary food drop                                | At the current position, merge only what fits the ground-pile limit; retain the rest without immediate collection.                    |
 | Food supply                                        | Random piles of 20–40; bounded replenishment and explicit spawn supply below.                                                         |
-| Respawn                                            | Same random placement as initial spawn; initially 100 health, zero carried food.                                                      |
+| Respawn                                            | Automatic in the death operation; same random placement as initial spawn, 100 health, zero carried food/documents.                    |
 
 ### Initial implementation algorithms
 
@@ -380,8 +381,8 @@ A command runner or minimal API client is sufficient for the first harness. Rend
 | Concurrent collection attempts                                       | No duplicate food or document custody; at most one Player enters the tile, even when ground food remains.                                                         |
 | Attempt to take a living player's carried property                   | Rejected even when their client is closed.                                                                                                                        |
 | Eating with excess requests, little food, or full health             | Restore min(requested, carried food, missing health); no waste, health above 100, clock, or quota.                                                                |
-| Move and collect food, then reach zero health                        | Resolve death at the destination; include collected food in the death drop and preserve uncollected ground food beneath the dead Player. Eating is not automatic! |
-| Both combat participants have one health                             | Both die; each inventory drops once onto now empty tiles.                                                                                                         |
+| Move and collect food, then reach zero health                        | Drop all carried and collected food, preserve uncollected ground food, then automatically respawn with 100 health and empty inventory. Eating is never automatic. |
+| Both combat participants have one health                             | Both inventories drop once onto distinct empty tiles; both Players automatically respawn with 100 health and empty inventories.                                   |
 | Multiple attackers                                                   | Match the combat examples without healing or retaliation.                                                                                                         |
 | Attack and collection arrive together                                | Execute each as received at the atomic authority; the first processed action commits, and the next validates the resulting state. No attack-priority scheduler.   |
 | Partial food drop into an almost full pile                           | With capacity 100, pile 90, and request/carried food 30, drop 10 and retain 20.                                                                                   |
@@ -389,7 +390,7 @@ A command runner or minimal API client is sufficient for the first harness. Rend
 | Create, copy, edit, or delete carried documents                      | Any living Player can create any number; the carrier controls documents without author/provenance permissions.                                                    |
 | Invalid request followed by valid requests                           | Reject the invalid request without changes; later requests execute independently on arrival with no application command queue.                                    |
 | Placement conflicts or a crowded sampling area                       | Retry random candidates and expand search/world extent; never lose inventory or reject solely because the sampled area is full.                                   |
-| Initial spawn and respawn                                            | Use the same placement, health, food, and reachable-supply rules; respawn retains the Player UUID.                                                                |
+| Initial spawn and respawn                                            | Use the same placement, health, food, and reachable-supply rules; automatic respawn retains the Player UUID and token and requires no client command.             |
 | Communication                                                        | Players exchange ordinary text documents; there is no separate message or chat entity.                                                                            |
 
 The system is ready for a front end when the selected contracts run in a persistent headless simulation and scenario tests preserve these invariants. Banking, countries, and armies remain behaviors supported through Player and Item interactions.

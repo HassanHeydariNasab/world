@@ -55,14 +55,21 @@
   let deleteConfirm = $state(false);
   let avatarInput = $state<HTMLInputElement>();
   let connection: WorldConnection | undefined;
+  let previousPosition: Position | undefined;
   $effect(() => {
-    if (current?.player.health === 0) {
+    const position = current?.player.position;
+    if (
+      current?.player.health === 0 ||
+      (position && previousPosition && distance(previousPosition, position) > 1)
+    ) {
       paper = null;
       draft = '';
       editorOpen = false;
       paperStale = false;
       deleteConfirm = false;
+      selected = null;
     }
+    previousPosition = position;
   });
   async function uploadAvatar(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -352,13 +359,6 @@
           >
         </div>{/if}
       {#if !connected}<p class="connection-message" role="status">Reconnecting…</p>{/if}
-      {#if !alive}<div class="death-banner">
-          <span>Your player has died.</span><button
-            class="primary"
-            disabled={locked}
-            onclick={() => act('respawn', {})}><RotateCcw size={16} />Respawn</button
-          >
-        </div>{/if}
       <div class="play-layout">
         <section class="terrain" aria-label="World map">
           {#if view}<WorldMap

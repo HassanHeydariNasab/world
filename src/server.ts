@@ -17,7 +17,6 @@ import {
   dropFood,
   attackPlayer,
   renamePlayer,
-  respawnPlayer,
   logout,
   createDocument,
   readDocument,
@@ -164,10 +163,6 @@ export function createHealthServer(checkReady: () => Promise<void>, stores?: Sto
     });
     app.post('/rename', json, async (req: Request, res: Response) => {
       res.json(await renamePlayer(stores, actor(req), req.body));
-    });
-    app.post('/respawn', json, async (req: Request, res: Response) => {
-      emptyInputSchema.parse(req.body);
-      res.json(await respawnPlayer(stores, actor(req)));
     });
     app.post('/auth/logout', json, async (req: Request, res: Response) => {
       emptyInputSchema.parse(req.body);
