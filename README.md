@@ -46,6 +46,23 @@ Deploy only `compose.yaml` (equivalent to `docker compose -f compose.yaml up -d 
 
 Set `FRONTEND_ORIGIN=https://play.example.com` and `VITE_WORLD_SERVER_URL=https://world.example.com` to your actual frontend and API origins before building, and configure unique PostgreSQL/S3 credentials. Keep both HTTPS domains on the same site for the session cookie. Rebuild the frontend after changing its public API URL. After the first deployment, initialize avatar storage with `docker compose -f compose.yaml exec backend node scripts/setup-avatars.ts`. Application health checks and storage connections stay inside the Compose network.
 
+## Place food farms
+
+Set `CRON_SECRET` to a secret generated with `openssl rand -hex 32`, then restart the API (rebuild/recreate the backend when using Compose). This is the shared secret for cron jobs; an empty or unset secret disables the route. Keep it on the server, separate from player tokens.
+
+```sh
+curl --fail-with-body -X POST https://world.example.com/crons/seed-food \
+  -H "Authorization: Bearer $CRON_SECRET" \
+  -H 'Content-Type: application/json' \
+  -d '{}'
+```
+
+Each call adds rectangular patches, usually 3–8 tiles per side, until at least 20% of all tiles inside the current saved bounds contain ground food. Every new tile has 20–40 food, within pile capacity. Entire patches must be empty: no players, ground documents, or existing food inside them. Existing food counts toward coverage and is preserved, as are player inventories and documents. Crowded areas fall back to narrow rectangles. Bounds do not expand, and a world with too many occupied tiles returns `409 insufficient_farm_space` without changes.
+
+The response includes `generated` food quantity, `addedTiles`, `foodTiles`, `totalTiles`, fractional `coverage`, and `farms` rectangles (`minX`, `minY`, `maxX`, `maxY`). Calls at or above 20% add nothing. This guarantees coverage when the call completes; harvesting and later world expansion can lower it, so call again when needed. Admin generation counts toward total food and can exceed the ordinary supply budget, pausing automatic replenishment until consumption brings it below that target.
+
+Placement is atomic and durable through the existing world mutation path. Whole-world planning blocks the Valkey primary while running; very large worlds need batched generation before using this route at scale. Use HTTPS for remote requests, or loopback HTTP when calling directly on the server. Supply the token in the authorization header, never in the URL.
+
 ## SvelteKit frontend
 
 The client lives in `frontend/` and uses Svelte 5, SvelteKit 3 with the Node adapter, Lucide icons, and native browser WebSockets. `npm run services:up` starts both application containers alongside the storage services.

@@ -36,6 +36,7 @@ const statuses: Record<string, number> = {
   out_of_reach: 409,
   out_of_bounds: 409,
   already_exists: 409,
+  insufficient_farm_space: 409,
 };
 
 async function evaluateScript(
@@ -57,7 +58,7 @@ async function evaluateScript(
       if (result.error === 'authority_halted') stores.halted = true;
       throw new ApiError(statuses[result.error] ?? 503, result.error, result.uncertain ?? false);
     }
-    for (const field of ['documents', 'tiles']) {
+    for (const field of ['documents', 'tiles', 'farms']) {
       if (result[field] && !Array.isArray(result[field])) result[field] = [];
     }
     if (!readOnly) {

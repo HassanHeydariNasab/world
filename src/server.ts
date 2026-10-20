@@ -1,5 +1,6 @@
 import { uploadAvatar, readAvatar } from './avatars.ts';
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { ZodError } from 'zod';
 import type { ErrorRequestHandler, RequestHandler, Request, Response } from 'express';
@@ -24,9 +25,14 @@ import {
   copyDocument,
   deleteDocument,
   dropDocument,
+  plantFarms,
 } from './world.ts';
 
-export function createHealthServer(checkReady: () => Promise<void>, stores?: Stores) {
+export function createHealthServer(
+  checkReady: () => Promise<void>,
+  stores?: Stores,
+  cronSecret = '',
+) {
   const frontendOrigin = new URL(process.env.FRONTEND_ORIGIN ?? 'http://127.0.0.1:5173').origin;
   const app = express();
   app.disable('x-powered-by');
@@ -123,6 +129,22 @@ export function createHealthServer(checkReady: () => Promise<void>, stores?: Sto
         },
       }),
     ];
+    app.post(
+      '/crons/seed-food',
+      (req: Request, _res: Response, next: express.NextFunction) => {
+        if (!cronSecret) throw new ApiError(404, 'not_found');
+        const expected = Buffer.from(`Bearer ${cronSecret}`);
+        const supplied = Buffer.from(req.get('authorization') ?? '');
+        if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+          throw new ApiError(401, 'unauthorized');
+        next();
+      },
+      json,
+      async (req: Request, res: Response) => {
+        emptyInputSchema.parse(req.body);
+        res.json(await plantFarms(stores));
+      },
+    );
     app.post('/auth/signup', json, async (req: Request, res: Response) => {
       sendSession(req, res, await signup(stores, req.body));
     });

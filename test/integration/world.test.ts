@@ -1297,6 +1297,209 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
     },
   );
   await t.test(
+    'secret farm route preserves occupants and atomically reaches 20% tile coverage',
+    async () => {
+      const isolated = createClient({
+        database: 5,
+        socket: { path: socket, reconnectStrategy: false },
+      });
+      isolated.on('error', () => {});
+      await isolated.connect();
+      const model = { sql: sql!, valkey: isolated };
+      const token = 'f'.repeat(64);
+      const api = createHealthServer(async () => {}, model, token);
+      try {
+        const identity = (
+          await sql!.query('SELECT authority_id FROM world_storage WHERE singleton')
+        )[0].authority_id;
+        await isolated.eval(worldScript, {
+          arguments: [
+            JSON.stringify({
+              command: {
+                type: 'init',
+                authorityId: identity,
+                capacity: 50,
+                groundCapacity: 100,
+                seed: 12345,
+                now: 0,
+              },
+            }),
+          ],
+        });
+        const a = await fixture();
+        const session = await actions.createSession(model, a.id, 'farmer');
+        const farmer = { id: a.id, token: session.token };
+        const document = await actions.createDocument(model, farmer, {
+          content: 'Keep this document',
+        });
+        await actions.dropDocument(model, farmer, { id: document.id });
+        const b = await fixture();
+        await actions.createSession(model, b.id, 'neighbor');
+        async function state() {
+          const entries = await Promise.all(
+            (await isolated.keys('*'))
+              .sort()
+              .map(async (key) => [
+                key,
+                (await isolated.type(key)) === 'set'
+                  ? (await isolated.sMembers(key)).sort()
+                  : await isolated.hGetAll(key),
+              ]),
+          );
+          return Object.fromEntries(entries);
+        }
+        const before = await state();
+        api.listen(0, '127.0.0.1');
+        await once(api, 'listening');
+        const base = `http://127.0.0.1:${(api.address() as { port: number }).port}`;
+        function post(authorization?: string, body: unknown = {}) {
+          return fetch(base + '/crons/seed-food', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(authorization ? { authorization } : {}),
+            },
+            body: JSON.stringify(body),
+          });
+        }
+        for (const authorization of [
+          undefined,
+          'Bearer short',
+          `Bearer ${'e'.repeat(64)}`,
+          `Bearer ${farmer.token}`,
+        ]) {
+          const response = await post(authorization);
+          assert.equal(response.status, 401);
+          assert.deepEqual(await response.json(), { error: 'unauthorized' });
+        }
+        assert.equal(
+          (await fetch(base + '/crons/seed-food?token=' + token, { method: 'POST' })).status,
+          401,
+        );
+        assert.equal(
+          (
+            await fetch(base + '/crons/seed-food', {
+              headers: { authorization: `Bearer ${token}` },
+            })
+          ).status,
+          404,
+        );
+        assert.equal((await post(`Bearer ${token}`, { coverage: 1 })).status, 400);
+        assert.deepEqual(await state(), before);
+        const responses = await Promise.all([post(`Bearer ${token}`), post(`Bearer ${token}`)]);
+        assert(responses.every((response) => response.status === 200));
+        const results = (await Promise.all(responses.map((response) => response.json()))) as any[];
+        assert.equal(results.filter((result) => result.generated === 0).length, 1);
+        const result = results.find((result) => result.generated > 0)!;
+        const after = await state();
+        const planted = new Set<string>();
+        assert(result.farms.some((farm: any) => farm.maxX > farm.minX && farm.maxY > farm.minY));
+        for (const farm of result.farms) {
+          for (let x = farm.minX; x <= farm.maxX; x++) {
+            for (let y = farm.minY; y <= farm.maxY; y++) {
+              assert(x >= Number(before.meta.minX) && x <= Number(before.meta.maxX));
+              assert(y >= Number(before.meta.minY) && y <= Number(before.meta.maxY));
+              const key = `g:${x},${y}`;
+              assert(!planted.has(key));
+              planted.add(key);
+              assert(!before[key]);
+              assert(!after[key].playerId && !after[key].contentId);
+              assert(Number(after[key].food) >= 20 && Number(after[key].food) <= 40);
+            }
+          }
+        }
+        assert.equal(planted.size, result.addedTiles);
+        for (const [key, value] of Object.entries(before))
+          if (key !== 'meta') assert.deepEqual(after[key], value);
+        for (const field of ['minX', 'minY', 'maxX', 'maxY'])
+          assert.equal(after.meta[field], before.meta[field]);
+        const foodTiles = Object.keys(after).filter(
+          (key) => key.startsWith('g:') && after[key].food,
+        ).length;
+        assert.equal(result.foodTiles, foodTiles);
+        assert.equal(
+          result.totalTiles,
+          (Number(before.meta.maxX) - Number(before.meta.minX) + 1) *
+            (Number(before.meta.maxY) - Number(before.meta.minY) + 1),
+        );
+        assert(foodTiles >= Math.ceil(result.totalTiles / 5));
+        assert.equal(result.coverage, foodTiles / result.totalTiles);
+        assert.equal(
+          result.generated,
+          [...planted].reduce((sum, key) => sum + Number(after[key].food), 0),
+        );
+        assert.equal(
+          Number(after.meta.totalFood),
+          Number(before.meta.totalFood) + result.generated,
+        );
+        const repeated = (await (await post(`Bearer ${token}`)).json()) as any;
+        assert.equal(repeated.generated, 0);
+        assert.deepEqual(repeated.farms, []);
+        assert.deepEqual(await state(), after);
+        await auditWorld(sql!, isolated);
+
+        // Simulate collecting enough piles to fall below the target, then top up again.
+        const consumed = [...planted].slice(0, foodTiles - Math.ceil(result.totalTiles / 5) + 1);
+        for (const key of consumed) {
+          await isolated.del(key);
+          await isolated.hIncrBy('meta', 'totalFood', -Number(after[key].food));
+        }
+        assert((await actions.plantFarms(model)).addedTiles > 0);
+        await auditWorld(sql!, isolated);
+
+        // A document-packed world leaves only a one-tile-wide strip available.
+        await isolated.flushDb();
+        await isolated.hSet('meta', {
+          ...before.meta,
+          players: '0',
+          sumX: '0',
+          sumY: '0',
+          totalFood: '0',
+          minX: '0',
+          maxX: '4',
+          minY: '0',
+          maxY: '4',
+        });
+        const version = (
+          await sql!.query(
+            "INSERT INTO document_content(content) VALUES ('farm obstacle') RETURNING content_ref",
+          )
+        )[0];
+        for (let x = 0; x < 5; x++) {
+          if (x === 2) continue;
+          for (let y = 0; y < 5; y++) {
+            const paper = (
+              await sql!.query('INSERT INTO documents DEFAULT VALUES RETURNING id')
+            )[0];
+            await isolated.hSet(`g:${x},${y}`, 'contentId', paper.id);
+            await isolated.hSet('docrefs', paper.id, version.content_ref);
+          }
+        }
+        const narrow = await actions.plantFarms(model);
+        assert.equal(narrow.foodTiles, 5);
+        assert.equal(narrow.coverage, 0.2);
+        assert(narrow.farms.every((farm: any) => farm.minX === 2 && farm.maxX === 2));
+        await auditWorld(sql!, isolated);
+        for (let y = 0; y < 5; y++) {
+          const paper = (await sql!.query('INSERT INTO documents DEFAULT VALUES RETURNING id'))[0];
+          await isolated.hDel(`g:2,${y}`, 'food');
+          await isolated.hSet(`g:2,${y}`, 'contentId', paper.id);
+          await isolated.hSet('docrefs', paper.id, version.content_ref);
+        }
+        await isolated.hSet('meta', 'totalFood', '0');
+        await auditWorld(sql!, isolated);
+        const blocked = await state();
+        const response = await post(`Bearer ${token}`);
+        assert.equal(response.status, 409);
+        assert.deepEqual(await response.json(), { error: 'insufficient_farm_space' });
+        assert.deepEqual(await state(), blocked);
+      } finally {
+        if (api.listening) await new Promise<void>((resolve) => api.close(() => resolve()));
+        isolated.destroy();
+      }
+    },
+  );
+  await t.test(
     'supply is bounded, counts hoards and never catches up missed intervals',
     async () => {
       const now = Math.floor(Date.now() / 1000);

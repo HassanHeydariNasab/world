@@ -102,6 +102,9 @@ export function replenishFood(stores: Stores, now = Math.floor(Date.now() / 1000
     now: nonnegativeIntegerSchema.parse(now),
   });
 }
+export function plantFarms(stores: Stores) {
+  return mutateWorld(stores, undefined, { type: 'farms' });
+}
 export function movePlayer(stores: Stores, actor: Actor, value: unknown) {
   const input = moveInputSchema.parse(value);
   return mutateWorld(stores, actor, { type: 'move', ...input });

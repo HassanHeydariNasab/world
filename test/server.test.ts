@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createHealthServer } from '../src/server.ts';
+import type { Stores } from '../src/stores.ts';
 
 test('liveness stays available when readiness fails; failures disclose no credentials', async (t) => {
   let ready = true;
@@ -49,4 +50,17 @@ test('direct browser requests allow only the configured origin and credentialed 
     (await fetch(base + '/healthz', { headers: { origin: 'https://other.invalid' } })).status,
     403,
   );
+});
+
+test('cron route is disabled without a configured secret', async (t) => {
+  const server = createHealthServer(async () => {}, {} as Stores);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const response = await fetch(
+    `http://127.0.0.1:${(server.address() as { port: number }).port}/crons/seed-food`,
+    { method: 'POST', headers: { authorization: `Bearer ${'f'.repeat(64)}` } },
+  );
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), { error: 'not_found' });
 });

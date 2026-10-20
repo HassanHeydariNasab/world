@@ -194,6 +194,70 @@ local function supply(budget)
     meta.totalFood = str(int(meta.totalFood, 0) + made)
     return made
 end
+local function plantFarms()
+    -- shortcut: whole-world planning blocks the primary; batch before large-world use.
+    local minX, maxX, minY, maxY = int(meta.minX), int(meta.maxX), int(meta.minY), int(meta.maxY)
+    local width, height = int(maxX - minX + 1, 1), int(maxY - minY + 1, 1)
+    local totalTiles = int(width * height, 1)
+    local target = math.ceil(totalTiles / 5)
+    local foodTiles, blocked, cursor, counted = 0, 0, '0', {}
+    repeat
+        local page = redis.call('SCAN', cursor, 'MATCH', 'g:*', 'COUNT', 1000)
+        cursor = page[1]
+        for _, key in ipairs(page[2]) do
+            if not counted[key] then
+                counted[key] = true
+                local x, y = string.match(key, '^g:(%-?%d+),(%-?%d+)$')
+                x, y = int(x), int(y)
+                if key ~= 'g:' .. coord(x, y) or x < minX or x > maxX or y < minY or y > maxY then fail('invalid_state') end
+                local g = ground(x, y)
+                if g.food then foodTiles = foodTiles + 1
+                elseif g.playerId or g.contentId then blocked = blocked + 1 end
+            end
+        end
+    until cursor == '0'
+    if totalTiles - blocked < target then fail('insufficient_farm_space') end
+    local farms, generated, addedTiles = {}, 0, 0
+    local function plant(x1, y1, x2, y2)
+        for x = x1, x2 do
+            for y = y1, y2 do if not empty(x, y) then return false end end
+        end
+        for x = x1, x2 do
+            for y = y1, y2 do
+                local amount = math.min(rand(20, 40), groundCap)
+                ground(x, y).food = str(amount)
+                generated = generated + amount
+                addedTiles = addedTiles + 1; foodTiles = foodTiles + 1
+            end
+        end
+        farms[#farms + 1] = { minX = x1, minY = y1, maxX = x2, maxY = y2 }
+        return true
+    end
+    local misses = 0
+    while foodTiles < target and misses < 64 do
+        local w, h = math.min(rand(3, 8), width), math.min(rand(3, 8), height)
+        local x, y = rand(minX, maxX - w + 1), rand(minY, maxY - h + 1)
+        if not plant(x, y, x + w - 1, y + h - 1) then misses = misses + 1 end
+    end
+    -- Narrow empty runs keep the coverage guarantee even when larger rectangles cannot fit.
+    local y = minY
+    while foodTiles < target and y <= maxY do
+        local x = minX
+        while foodTiles < target and x <= maxX do
+            if empty(x, y) then
+                local last = x
+                while last < math.min(x + 7, maxX) and empty(last + 1, y) do last = last + 1 end
+                plant(x, y, last, y)
+                x = last + 1
+            else x = x + 1 end
+        end
+        y = y + 1
+    end
+    if foodTiles < target then fail('insufficient_farm_space') end
+    meta.totalFood = str(int(int(meta.totalFood, 0) + generated, 0))
+    return { generated = generated, addedTiles = addedTiles, foodTiles = foodTiles,
+        totalTiles = totalTiles, coverage = foodTiles / totalTiles, farms = farms }
+end
 local function spawn(id, name, token, old)
     local ox, oy
     if old then
@@ -272,6 +336,7 @@ local function run()
         meta.lastSupply = str(a.now)
         return { generated = supply(20 * math.max(1, int(meta.players))) }
     end
+    if a.type == 'farms' then return plantFarms() end
     if a.type == 'session' then
         local existing = h('p:' .. id)
         if not existing.health then

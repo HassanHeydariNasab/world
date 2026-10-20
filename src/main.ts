@@ -25,7 +25,7 @@ async function checkReady() {
   if (pong !== 'PONG' || stores.halted || flags.some(Boolean)) throw new Error('Stores not ready');
 }
 
-const server = createHealthServer(checkReady, stores);
+const server = createHealthServer(checkReady, stores, config.cronSecret);
 let supplyRunning = false;
 const supplyTimer = setInterval(async () => {
   if (supplyRunning || !server.listening) return;

@@ -32,6 +32,7 @@ services:
       DATABASE_URL: postgresql://world:${POSTGRES_PASSWORD:?Copy .env.example to .env first}@postgres:5432/world
       VALKEY_URL: redis://valkey:6379
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://127.0.0.1:5173}
+      CRON_SECRET: ${CRON_SECRET:-}
       S3_ENDPOINT: http://rustfs:9000
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_BUCKET: ${S3_BUCKET:-world-avatars}

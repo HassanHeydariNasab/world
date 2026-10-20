@@ -23,3 +23,16 @@ test('config defaults to loopback and validates supplied ports/URLs without leak
   );
   assert.throws(() => readConfig({ ...env, HOST: ' ' }), /HOST/);
 });
+
+test('cron route defaults to disabled and requires a long header-safe secret when enabled', () => {
+  assert.equal(readConfig(env).cronSecret, '');
+  assert.equal(readConfig({ ...env, CRON_SECRET: '' }).cronSecret, '');
+  const token = 'f'.repeat(64);
+  assert.equal(readConfig({ ...env, CRON_SECRET: token }).cronSecret, token);
+  for (const CRON_SECRET of ['short', 'f'.repeat(257), 'f'.repeat(32) + '\n']) {
+    assert.throws(
+      () => readConfig({ ...env, CRON_SECRET }),
+      (error: Error) => error.message === 'CRON_SECRET is invalid',
+    );
+  }
+});
