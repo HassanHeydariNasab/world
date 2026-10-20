@@ -17,7 +17,7 @@ npm run services:up
 docker compose exec backend node scripts/setup-avatars.ts
 ```
 
-Compose builds and starts the frontend at `http://127.0.0.1:5173` and the API at `http://127.0.0.1:3000`, waiting for storage and API readiness before starting dependent services. PostgreSQL uses loopback port 25432 and Valkey uses 26379 to avoid the usual local service ports. `.env` is ignored; its example credentials are for local development only. If changing the PostgreSQL password, use a URL-safe value and update both POSTGRES_PASSWORD and DATABASE_URL before first initialization. Existing database volumes retain their original credentials.
+Compose automatically includes `compose.override.yaml` for local commands, publishing the frontend at `http://127.0.0.1:5173` and the API at `http://127.0.0.1:3000`, waiting for storage and API readiness before starting dependent services. PostgreSQL uses loopback port 25432 and Valkey uses 26379 to avoid the usual local service ports. `.env` is ignored; its example credentials are for local development only. If changing the PostgreSQL password, use a URL-safe value and update both POSTGRES_PASSWORD and DATABASE_URL before first initialization. Existing database volumes retain their original credentials.
 
 RustFS provides private S3 storage on loopback port 29000, with its console on 29001 and files in the `rustfs_data` Docker volume. Generate separate random S3 access/secret values (for example with `openssl rand -hex 32`) and put them in `.env`; Compose and the API use the same values. `npm run avatars:setup` creates the private bucket idempotently. The API reads `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`; omitting the endpoint disables uploads for headless installations.
 
@@ -39,6 +39,12 @@ TypeORM applies pending migrations automatically when the database initializes (
 Create a migration with `npx typeorm migration:create migrations/DescribeChange`, use `import type { MigrationInterface, QueryRunner } from 'typeorm'` for Node's native TypeScript support, and implement its `up` and `down` methods. Timestamped migration classes are discovered automatically. Run `npm run format`, review the SQL, then restart the app to apply it. Never edit an applied migration; TypeORM tracks names/timestamps rather than file checksums.
 
 Integration tests require local `valkey-server` 9.1.2, `pg_dump`/`pg_restore` matching PostgreSQL 18, and development PostgreSQL credentials allowed to create temporary schemas/databases. Tests start a private Unix-socket Valkey, use generated SQL schemas/databases, and remove only their fixtures. Do not point tests at production. The suite covers independent-connection contention, exact food examples, session replacement, document conflicts, crowded placement, mutual death, OOM, compensation after injected write failure, SIGKILL/AOF recovery, and coordinated backup/restore. MMO load and a human playtest remain open.
+
+## Dokploy deployment
+
+Deploy only `compose.yaml` (equivalent to `docker compose -f compose.yaml up -d --build --wait`). The base file publishes no host ports; keep `compose.override.yaml` out of deployment commands. In Dokploy's Domains tab, route the frontend domain to service `frontend`, container port `5173`, and the API domain to service `backend`, container port `3000`. Host port `3000` can remain in use by Dokploy or another application. Remove any manually configured host-port publications for these services.
+
+Set `FRONTEND_ORIGIN=https://play.example.com` and `VITE_WORLD_SERVER_URL=https://world.example.com` to your actual frontend and API origins before building, and configure unique PostgreSQL/S3 credentials. Keep both HTTPS domains on the same site for the session cookie. Rebuild the frontend after changing its public API URL. After the first deployment, initialize avatar storage with `docker compose -f compose.yaml exec backend node scripts/setup-avatars.ts`. Application health checks and storage connections stay inside the Compose network.
 
 ## SvelteKit frontend
 

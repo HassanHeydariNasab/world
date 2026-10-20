@@ -8,8 +8,8 @@ services:
       network: ${BUILD_NETWORK:-default}
       args:
         VITE_WORLD_SERVER_URL: ${VITE_WORLD_SERVER_URL:-http://127.0.0.1:3000}
-    ports:
-      - '127.0.0.1:5173:5173'
+    expose:
+      - '5173'
     depends_on:
       backend:
         condition: service_healthy
@@ -37,8 +37,8 @@ services:
       S3_BUCKET: ${S3_BUCKET:-world-avatars}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Configure S3 credentials in .env}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Configure S3 credentials in .env}
-    ports:
-      - '127.0.0.1:3000:3000'
+    expose:
+      - '3000'
     depends_on:
       postgres:
         condition: service_healthy
@@ -63,8 +63,6 @@ services:
       POSTGRES_USER: world
       POSTGRES_DB: world
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env first}
-    ports:
-      - '127.0.0.1:25432:5432'
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -85,8 +83,6 @@ services:
       - 512mb
       - --maxmemory-policy
       - noeviction
-    ports:
-      - '127.0.0.1:26379:6379'
     volumes:
       - valkey_data:/data
     healthcheck:
@@ -103,9 +99,6 @@ services:
       RUSTFS_CONSOLE_ENABLE: 'true'
       RUSTFS_OBS_LOGGER_LEVEL: warn
     command: ['/data']
-    ports:
-      - '127.0.0.1:29000:9000'
-      - '127.0.0.1:29001:9001'
     volumes:
       - rustfs_data:/data
     healthcheck:
