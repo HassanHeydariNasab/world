@@ -6,3 +6,5 @@ coverage/
 backups/
 *.log
 __pycache__/
+.svelte-kit/
+frontend/build/

@@ -9,6 +9,15 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { createClient } from 'redis';
+import sharp from 'sharp';
+import {
+  CreateBucketCommand,
+  DeleteObjectsCommand,
+  DeleteBucketCommand,
+  ListObjectsV2Command,
+} from '@aws-sdk/client-s3';
+import { createAvatarStorage } from '../../src/avatars.ts';
+import { WebSocket } from 'ws';
 import { signup, login } from '../../src/auth.ts';
 import { createDatabase } from '../../src/database.ts';
 import type { DataSource } from 'typeorm';
@@ -477,6 +486,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
         const model = { sql: sql!, valkey: isolated };
         const session = await actions.createSession(model, row[0].id, 'fixture');
         const actor = { id: session.playerId, token: session.token };
+        assert.equal((await actions.getPlayer(model, actor)).foodCapacity, 10);
         const old = await isolated.hGetAll(`p:${actor.id}`),
           x = Number(old.x),
           y = Number(old.y);
@@ -786,6 +796,319 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       assert(attempts.some((response) => response.status === 401));
       await new Promise<void>((resolve) => server!.close(() => resolve()));
       server = undefined;
+    },
+  );
+  await t.test('browser signs in and sends commands directly with a server cookie', async () => {
+    const api = createHealthServer(async () => {}, world);
+    api.listen(0, '127.0.0.1');
+    await once(api, 'listening');
+    const base = `http://127.0.0.1:${(api.address() as { port: number }).port}`;
+    const origin = process.env.FRONTEND_ORIGIN ?? 'http://127.0.0.1:5173';
+    const clients: WebSocket[] = [];
+    try {
+      const credentials = {
+        email: `${randomUUID()}@example.invalid`,
+        password: 'direct browser test password',
+        name: 'Direct browser',
+      };
+      const signup = await fetch(base + '/auth/signup', {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify(credentials),
+      });
+      assert.equal(signup.status, 200);
+      assert.equal(signup.headers.get('access-control-allow-origin'), origin);
+      assert(!JSON.stringify(await signup.json()).includes('token'));
+      const login = await fetch(base + '/auth/login', {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({ email: credentials.email, password: credentials.password }),
+      });
+      assert.equal(login.status, 200);
+      const data = (await login.json()) as { playerId: string; token?: string };
+      assert.equal(data.token, undefined);
+      const setCookie = login.headers.get('set-cookie')!;
+      assert.match(setCookie, /HttpOnly/);
+      assert.match(setCookie, /SameSite=Strict/);
+      const cookie = setCookie.split(';')[0]!;
+      assert.equal((await fetch(base + '/me', { headers: { origin, cookie } })).status, 200);
+      assert.equal(
+        (
+          await fetch(base + '/rename', {
+            method: 'POST',
+            headers: { cookie, 'content-type': 'application/json' },
+            body: JSON.stringify({ name: 'forged' }),
+          })
+        ).status,
+        403,
+      );
+      const wsUrl = base.replace('http:', 'ws:') + '/socket';
+      const anonymous = new WebSocket(wsUrl, { origin });
+      clients.push(anonymous);
+      assert.equal((await once(anonymous, 'close'))[0], 4001);
+      const denied = new WebSocket(wsUrl, { origin: 'https://other.invalid', headers: { cookie } });
+      clients.push(denied);
+      const rejected = await new Promise<number>((resolve) => {
+        denied.on('error', () => {});
+        denied.on('unexpected-response', (_request, response) => {
+          response.resume();
+          denied.terminate();
+          resolve(response.statusCode!);
+        });
+      });
+      assert.equal(rejected, 401);
+      const ws = new WebSocket(wsUrl, { origin, headers: { cookie } });
+      clients.push(ws);
+      const messages: any[] = [];
+      ws.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
+      async function waitFor(predicate: (message: any) => boolean) {
+        for (let i = 0; i < 200; i++) {
+          const message = messages.find(predicate);
+          if (message) return message;
+          await delay(10);
+        }
+        assert.fail('Direct browser socket response did not arrive');
+      }
+      await waitFor((message) => message.type === 'state');
+      const id = randomUUID();
+      ws.send(JSON.stringify({ id, command: 'rename', body: { name: 'Direct WS' } }));
+      const result = await waitFor((message) => message.id === id);
+      assert.equal(result.result.player.name, 'Direct WS');
+      const closed = once(ws, 'close');
+      const logout = await fetch(base + '/auth/logout', {
+        method: 'POST',
+        headers: { origin, cookie, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(logout.status, 200);
+      assert.match(logout.headers.get('set-cookie')!, /Expires=Thu, 01 Jan 1970/);
+      assert.equal((await closed)[0], 4001);
+      assert.equal((await fetch(base + '/me', { headers: { origin, cookie } })).status, 401);
+    } finally {
+      for (const ws of clients) ws.terminate();
+      await new Promise<void>((resolve) => api.close(() => resolve()));
+    }
+  });
+  await t.test(
+    'private RustFS avatar upload, validation, replacement and world views',
+    { skip: !process.env.S3_ENDPOINT },
+    async () => {
+      const storage = createAvatarStorage()!;
+      storage.bucket = `world-test-${randomUUID()}`;
+      const actor = await fixture('Avatar player');
+      const api = createHealthServer(async () => {}, world);
+      world.avatars = storage;
+      try {
+        await storage.client.send(new CreateBucketCommand({ Bucket: storage.bucket }));
+        api.listen(0, '127.0.0.1');
+        await once(api, 'listening');
+        const port = (api.address() as { port: number }).port;
+        const base = `http://127.0.0.1:${port}`;
+        const image = await sharp({
+          create: { width: 64, height: 48, channels: 3, background: '#2859bd' },
+        })
+          .png()
+          .toBuffer();
+        const headers = {
+          'content-type': 'image/png',
+          origin: process.env.FRONTEND_ORIGIN ?? 'http://127.0.0.1:5173',
+          cookie: `world_session=${encodeURIComponent(JSON.stringify({ playerId: actor.id, token: actor.token }))}`,
+        };
+        const upload = await fetch(`${base}/avatar`, { method: 'POST', headers, body: image });
+        assert.equal(upload.status, 200);
+        const { avatarUrl } = (await upload.json()) as { avatarUrl: string };
+        assert.match(avatarUrl, /^\/avatars\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.webp$/);
+        const current = await actions.getPlayer(world, actor);
+        assert.equal(current.player.avatarUrl, avatarUrl);
+        const view = await actions.getNearbyWorld(world, actor, 8);
+        assert.equal(
+          view.tiles.find((tile: any) => tile.player?.id === actor.id).player.avatarUrl,
+          avatarUrl,
+        );
+        const downloaded = await fetch(base + avatarUrl);
+        assert.equal(downloaded.status, 200);
+        assert.equal(downloaded.headers.get('content-type'), 'image/webp');
+        assert.match(downloaded.headers.get('cache-control')!, /immutable/);
+        const metadata = await sharp(Buffer.from(await downloaded.arrayBuffer())).metadata();
+        assert.equal(metadata.width, 256);
+        assert.equal(metadata.height, 256);
+        const key = avatarUrl.slice('/avatars/'.length);
+        const anonymous = await fetch(`${process.env.S3_ENDPOINT}/${storage.bucket}/${key}`);
+        assert.ok([401, 403].includes(anonymous.status));
+        assert.equal(
+          (await fetch(`${base}/avatar`, { method: 'POST', headers, body: 'not an image' })).status,
+          400,
+        );
+        assert.equal(
+          (
+            await fetch(`${base}/avatar`, {
+              method: 'POST',
+              headers,
+              body: Buffer.alloc(2 * 1024 * 1024 + 1),
+            })
+          ).status,
+          413,
+        );
+        assert.equal(
+          (
+            await fetch(`${base}/avatar`, {
+              method: 'POST',
+              headers: { ...headers, authorization: `Bearer ${'a'.repeat(64)}` },
+              body: image,
+            })
+          ).status,
+          401,
+        );
+        assert.equal((await actions.getPlayer(world, actor)).player.avatarUrl, avatarUrl);
+        const replaced = await fetch(`${base}/avatar`, { method: 'POST', headers, body: image });
+        assert.equal(replaced.status, 200);
+        const next = (await replaced.json()) as { avatarUrl: string };
+        assert.notEqual(next.avatarUrl, avatarUrl);
+        assert.equal((await actions.getPlayer(world, actor)).player.avatarUrl, next.avatarUrl);
+      } finally {
+        if (api.listening) await new Promise<void>((resolve) => api.close(() => resolve()));
+        await sql!.query('UPDATE players SET avatar_key=NULL WHERE id=$1', [actor.id]);
+        const objects = await storage.client.send(
+          new ListObjectsV2Command({ Bucket: storage.bucket }),
+        );
+        if (objects.Contents?.length)
+          await storage.client.send(
+            new DeleteObjectsCommand({
+              Bucket: storage.bucket,
+              Delete: { Objects: objects.Contents.map(({ Key }) => ({ Key: Key! })) },
+            }),
+          );
+        await storage.client.send(new DeleteBucketCommand({ Bucket: storage.bucket }));
+        storage.client.destroy();
+        delete world.avatars;
+      }
+    },
+  );
+  await t.test(
+    'WebSocket commands push nearby state, reject forged actions, and revoke sessions',
+    async () => {
+      const a = await fixture('Socket Alice'),
+        b = await fixture('Socket Bob'),
+        far = await fixture('Far away');
+      const x = arena;
+      arena += 100;
+      await place(a, x, x, 90, 5);
+      await place(b, x + 1, x, 90, 5);
+      await place(far, x + 80, x, 90, 5);
+      server = createHealthServer(async () => {}, world);
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert(address && typeof address !== 'string');
+      const base = `ws://127.0.0.1:${address.port}/socket`;
+      const clients: WebSocket[] = [];
+      async function connect(actor: Actor) {
+        const messages: any[] = [];
+        const ws = new WebSocket(base, {
+          headers: { authorization: `Bearer ${actor.token}`, 'x-player-id': actor.id },
+        });
+        clients.push(ws);
+        ws.on('message', (data) => messages.push(JSON.parse(data.toString())));
+        await once(ws, 'open');
+        async function waitFor(predicate: (value: any) => boolean) {
+          for (let i = 0; i < 200; i++) {
+            const result = messages.find(predicate);
+            if (result) return result;
+            await delay(10);
+          }
+          assert.fail('Expected WebSocket message did not arrive');
+        }
+        await waitFor((message) => message.type === 'state');
+        async function command(command: string, body: unknown) {
+          const id = randomUUID();
+          ws.send(JSON.stringify({ id, command, body }));
+          return waitFor((message) => message.type === 'result' && message.id === id);
+        }
+        return { ws, messages, waitFor, command };
+      }
+      try {
+        const missing = new WebSocket(base, {
+          headers: {
+            authorization: `Bearer ${'a'.repeat(64)}`,
+            'x-player-id': randomUUID(),
+          },
+        });
+        clients.push(missing);
+        const missingClosed = once(missing, 'close');
+        await once(missing, 'open');
+        assert.equal((await missingClosed)[0], 4001);
+        const first = await connect(a),
+          second = await connect(b),
+          distant = await connect(far);
+        const initial = first.messages[0];
+        assert.equal(initial.current.foodCapacity, 50);
+        assert(!JSON.stringify(initial).includes('token'));
+        assert(!JSON.stringify(initial).includes(far.id));
+        assert.equal(
+          (await second.command('rename', { name: 'Renamed neighbor' })).error,
+          undefined,
+        );
+        await first.waitFor(
+          (message) =>
+            message.type === 'state' &&
+            message.view.tiles.some((tile: any) => tile.player?.name === 'Renamed neighbor'),
+        );
+        assert.equal(distant.messages.filter((message) => message.type === 'state').length, 1);
+        assert.equal(
+          (await second.command('move', { from: { x: x + 1, y: x }, dx: 0, dy: 1 })).error,
+          undefined,
+        );
+        await first.waitFor(
+          (message) =>
+            message.type === 'state' &&
+            message.view.tiles.some(
+              (tile: any) => tile.player?.id === b.id && tile.position.y === x + 1,
+            ),
+        );
+        const invalid = await first.command('eat', { amount: 1, health: 100 });
+        assert.equal(invalid.status, 400);
+        assert.equal((await actions.getPlayer(world, a)).player.health, 90);
+        const created = (await first.command('documents/create', { content: 'WebSocket text سند' }))
+          .result;
+        const read = await first.command('documents/read', { id: created.id });
+        assert.equal(read.result.content, 'WebSocket text سند');
+        assert.equal(
+          (
+            await first.command('documents/edit', {
+              id: created.id,
+              expectedRef: created.contentRef,
+              content: 'Updated',
+            })
+          ).error,
+          undefined,
+        );
+        assert.equal(
+          (
+            await first.command('documents/edit', {
+              id: created.id,
+              expectedRef: created.contentRef,
+              content: 'Stale',
+            })
+          ).error,
+          'stale_document',
+        );
+        await actions.renamePlayer(world, b, { name: 'Changed outside socket' });
+        await first.waitFor(
+          (message) =>
+            message.type === 'state' &&
+            message.view.tiles.some((tile: any) => tile.player?.name === 'Changed outside socket'),
+        );
+        const ended = once(second.ws, 'close');
+        await actions.createSession(world, b.id);
+        assert.equal((await ended)[0], 4001);
+        const loggedOut = once(first.ws, 'close');
+        assert.equal((await first.command('auth/logout', {})).result.loggedOut, true);
+        assert.equal((await loggedOut)[0], 4001);
+      } finally {
+        for (const ws of clients) ws.terminate();
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+        server = undefined;
+      }
     },
   );
   await t.test(

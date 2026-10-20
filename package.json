@@ -17,17 +17,24 @@
     "restore": "node --env-file=.env scripts/recovery.ts restore",
     "services:up": "docker compose up -d --wait",
     "services:down": "docker compose down",
-    "check": "npm run format:check && npm run typecheck && npm test",
+    "check": "npm run format:check && npm run typecheck && npm test && npm run check:web",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "dev:web": "npm run dev --workspace frontend",
+    "build:web": "npm run build --workspace frontend",
+    "check:web": "npm run check --workspace frontend",
+    "avatars:setup": "node --env-file=.env scripts/setup-avatars.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "3.1153.0",
     "bcrypt": "6.0.0",
     "express": "5.3.0",
     "pg": "8.23.1",
     "redis": "6.3.0",
     "reflect-metadata": "0.2.2",
+    "sharp": "0.35.5",
     "typeorm": "1.1.2",
+    "ws": "8.22.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -35,7 +42,12 @@
     "@types/express": "5.0.6",
     "@types/node": "24.19.2",
     "@types/pg": "8.23.1",
+    "@types/ws": "8.18.2",
     "prettier": "3.9.10",
+    "prettier-plugin-svelte": "4.1.1",
     "typescript": "7.0.2"
-  }
+  },
+  "workspaces": [
+    "frontend"
+  ]
 }

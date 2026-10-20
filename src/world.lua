@@ -281,7 +281,7 @@ local function run()
     end
     local p = readPlayer(id)
     if input.token == '' or p.token ~= input.token then fail('unauthorized') end
-    if a.type == 'me' then return { player = publicPlayer(id), documents = papers(id) } end
+    if a.type == 'me' then return { player = publicPlayer(id), documents = papers(id), foodCapacity = cap } end
     if a.type == 'view' then
         local tiles = {}
         for x = int(p.x) - a.radius, int(p.x) + a.radius do

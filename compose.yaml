@@ -39,6 +39,27 @@ services:
       timeout: 3s
       retries: 30
 
+  rustfs:
+    image: rustfs/rustfs:1.0.3
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:?Configure S3 credentials in .env}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:?Configure S3 credentials in .env}
+      RUSTFS_CONSOLE_ENABLE: 'true'
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+    command: ['/data']
+    ports:
+      - '127.0.0.1:29000:9000'
+      - '127.0.0.1:29001:9001'
+    volumes:
+      - rustfs_data:/data
+    healthcheck:
+      test: ['CMD', 'curl', '--fail', '--silent', 'http://127.0.0.1:9000/health']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
 volumes:
+  rustfs_data:
   postgres_data:
   valkey_data:

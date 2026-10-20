@@ -1,11 +1,14 @@
+import { uploadAvatar, readAvatar } from './avatars.ts';
 import { createServer } from 'node:http';
 import express from 'express';
 import { ZodError } from 'zod';
 import type { ErrorRequestHandler, RequestHandler, Request, Response } from 'express';
+import { attachRealtime } from './realtime.ts';
 import { signup, login } from './auth.ts';
 import { ApiError } from './errors.ts';
-import { emptyInputSchema, uuidSchema, bearerTokenSchema } from './validation.ts';
-import type { Actor, Stores } from './stores.ts';
+import { emptyInputSchema } from './validation.ts';
+import { cookieName, requestActor as actor } from './session.ts';
+import type { Stores } from './stores.ts';
 import {
   getPlayer,
   getNearbyWorld,
@@ -24,15 +27,34 @@ import {
   dropDocument,
 } from './world.ts';
 
-function actor(request: Request): Actor {
-  const token = bearerTokenSchema.safeParse(request.get('authorization'));
-  if (!token.success || !request.get('x-player-id')) throw new ApiError(401, 'unauthorized');
-  return { id: uuidSchema.parse(request.get('x-player-id')), token: token.data };
-}
-
 export function createHealthServer(checkReady: () => Promise<void>, stores?: Stores) {
+  const frontendOrigin = new URL(process.env.FRONTEND_ORIGIN ?? 'http://127.0.0.1:5173').origin;
   const app = express();
   app.disable('x-powered-by');
+  app.use((request, response, next) => {
+    response.vary('Origin');
+    const origin = request.get('origin');
+    if (origin && origin !== frontendOrigin) throw new ApiError(403, 'invalid_origin');
+    if (origin)
+      response.set({
+        'Access-Control-Allow-Origin': frontendOrigin,
+        'Access-Control-Allow-Credentials': 'true',
+        'Access-Control-Allow-Methods': 'GET, POST',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Player-Id',
+      });
+    if (
+      !origin &&
+      request.method === 'POST' &&
+      !request.get('authorization') &&
+      request.headers.cookie?.includes(`${cookieName}=`)
+    )
+      throw new ApiError(403, 'invalid_origin');
+    if (request.method === 'OPTIONS') {
+      response.sendStatus(204);
+      return;
+    }
+    next();
+  });
   let active = 0;
   app.use((_request, response, next) => {
     response.set('Cache-Control', 'no-store');
@@ -64,6 +86,28 @@ export function createHealthServer(checkReady: () => Promise<void>, stores?: Sto
     }
   });
   if (stores) {
+    app.post(
+      '/avatar',
+      async (req, _res, next) => {
+        await getPlayer(stores, actor(req));
+        next();
+      },
+      express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '2mb' }),
+      async (req: Request, res: Response) => {
+        if (!Buffer.isBuffer(req.body)) throw new ApiError(415, 'invalid_avatar');
+        res.json(await uploadAvatar(stores, actor(req), req.body));
+      },
+    );
+    app.get('/avatars/:playerId/:version', async (req: Request, res: Response) => {
+      const body = await readAvatar(stores.avatars, `${req.params.playerId}/${req.params.version}`);
+      res
+        .set({
+          'Content-Type': 'image/webp',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        })
+        .send(body);
+    });
     const json: RequestHandler[] = [
       (request: Request, _response: express.Response, next: express.NextFunction) => {
         if (!request.is('application/json')) throw new ApiError(415, 'json_required');
@@ -81,11 +125,25 @@ export function createHealthServer(checkReady: () => Promise<void>, stores?: Sto
       }),
     ];
     app.post('/auth/signup', json, async (req: Request, res: Response) => {
-      res.json(await signup(stores, req.body));
+      sendSession(req, res, await signup(stores, req.body));
     });
     app.post('/auth/login', json, async (req: Request, res: Response) => {
-      res.json(await login(stores, req.body));
+      sendSession(req, res, await login(stores, req.body));
     });
+    function sendSession(req: Request, res: Response, result: Awaited<ReturnType<typeof login>>) {
+      if (!req.get('origin')) {
+        res.json(result);
+        return;
+      }
+      const { token, ...publicResult } = result;
+      res.cookie(cookieName, JSON.stringify({ playerId: result.playerId, token }), {
+        httpOnly: true,
+        sameSite: 'strict',
+        secure: frontendOrigin.startsWith('https:'),
+        path: '/',
+      });
+      res.json(publicResult);
+    }
     app.get('/me', async (req: Request, res: Response) => {
       res.json(await getPlayer(stores, actor(req)));
     });
@@ -113,7 +171,9 @@ export function createHealthServer(checkReady: () => Promise<void>, stores?: Sto
     });
     app.post('/auth/logout', json, async (req: Request, res: Response) => {
       emptyInputSchema.parse(req.body);
-      res.json(await logout(stores, actor(req)));
+      const result = await logout(stores, actor(req));
+      res.clearCookie(cookieName, { path: '/' });
+      res.json(result);
     });
     app.post('/documents/create', json, async (req: Request, res: Response) => {
       res.json(await createDocument(stores, actor(req), req.body));
@@ -152,6 +212,7 @@ export function createHealthServer(checkReady: () => Promise<void>, stores?: Sto
   };
   app.use(errors);
   const server = createServer(app);
+  if (stores) attachRealtime(server, stores, frontendOrigin);
   server.requestTimeout = 10_000;
   server.headersTimeout = 10_000;
   return server;

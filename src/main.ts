@@ -1,3 +1,4 @@
+import { createAvatarStorage } from './avatars.ts';
 import { once } from 'node:events';
 import { createDatabase } from './database.ts';
 import { createClient } from 'redis';
@@ -13,7 +14,7 @@ const valkey = createClient({
   socket: { connectTimeout: 3000, reconnectStrategy: false },
 });
 valkey.on('error', () => console.error('Valkey connection error'));
-const stores = { sql: postgres, valkey, halted: false };
+const stores = { sql: postgres, valkey, halted: false, avatars: createAvatarStorage() };
 
 async function checkReady() {
   const [, pong, flags] = await Promise.all([
@@ -39,6 +40,7 @@ const supplyTimer = setInterval(async () => {
 }, 60_000);
 supplyTimer.unref();
 async function closeStores() {
+  stores.avatars?.client.destroy();
   if (valkey.isOpen) valkey.destroy();
   if (postgres.isInitialized) await postgres.destroy();
 }

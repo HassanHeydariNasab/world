@@ -3,3 +3,5 @@ backups/
 research/
 .env
 package-lock.json
+.svelte-kit/
+frontend/build/

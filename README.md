@@ -11,12 +11,16 @@ For a fresh checkout, create `.env` once; keep an existing `.env` so the running
 ```sh
 cp .env.example .env
 chmod 600 .env
+# Set unique S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY in .env first.
 npm ci
 npm run services:up
+npm run avatars:setup
 npm run dev
 ```
 
 The API listens at `http://127.0.0.1:3000`. PostgreSQL uses loopback port 25432 and Valkey uses 26379 to avoid the usual local service ports. `.env` is ignored; its example credentials are for local development only. If changing the PostgreSQL password, update both POSTGRES_PASSWORD and DATABASE_URL before first initialization. Existing database volumes retain their original credentials.
+
+RustFS provides private S3 storage on loopback port 29000, with its console on 29001 and files in the `rustfs_data` Docker volume. Generate separate random S3 access/secret values (for example with `openssl rand -hex 32`) and put them in `.env`; Compose and the API use the same values. `npm run avatars:setup` creates the private bucket idempotently. The API reads `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`; omitting the endpoint disables uploads for headless installations.
 
 ```sh
 curl --fail http://127.0.0.1:3000/healthz
@@ -34,6 +38,42 @@ TypeORM applies pending migrations automatically when the database initializes (
 Create a migration with `npx typeorm migration:create migrations/DescribeChange`, use `import type { MigrationInterface, QueryRunner } from 'typeorm'` for Node's native TypeScript support, and implement its `up` and `down` methods. Timestamped migration classes are discovered automatically. Run `npm run format`, review the SQL, then restart the app to apply it. Never edit an applied migration; TypeORM tracks names/timestamps rather than file checksums.
 
 Integration tests require local `valkey-server` 9.1.2, `pg_dump`/`pg_restore` matching PostgreSQL 18, and development PostgreSQL credentials allowed to create temporary schemas/databases. Tests start a private Unix-socket Valkey, use generated SQL schemas/databases, and remove only their fixtures. Do not point tests at production. The suite covers independent-connection contention, exact food examples, session replacement, document conflicts, crowded placement, mutual death, OOM, compensation after injected write failure, SIGKILL/AOF recovery, and coordinated backup/restore. MMO load and a human playtest remain open.
+
+## SvelteKit frontend
+
+The client lives in `frontend/` and uses Svelte 5, SvelteKit 3, Lucide icons, and native browser WebSockets. After the root `npm ci`, start the API and frontend in separate terminals:
+
+```sh
+npm run dev
+npm run dev:web
+```
+
+Open [the frontend](http://127.0.0.1:5173). Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents, renaming and respawning use the existing authoritative world functions.
+
+The browser connects directly to the world server for authentication, WebSockets and avatar media. SvelteKit serves the interface and has no API routes or WebSocket proxy. `VITE_WORLD_SERVER_URL` defaults to `http://127.0.0.1:3000`; set it in `frontend/.env` before building to change the public server address. Set `FRONTEND_ORIGIN` on the world server to the frontend's exact origin (default `http://127.0.0.1:5173`); the server allows credentialed CORS and WebSocket upgrades only from that browser origin. Headless clients continue to use their existing authorization headers.
+
+The Avatar button uploads JPEG, PNG or WebP images up to 2 MiB. The API validates and re-encodes them as 256×256 WebP, strips metadata, stores them privately in RustFS and publishes the new avatar to nearby players over WebSocket. S3 credentials stay on the world server; public immutable image URLs are served directly from its `/avatars/` route. PostgreSQL stores the account's avatar reference, outside the canonical physical Player model. Replaced or unpublished image objects are retained for now.
+
+All gameplay commands and document reads travel over the socket. The server pushes the player's state and 8-tile local view after world mutations, only sending a subscription when its snapshot changes. There is no browser polling or manual refresh. The current single-process API publishes changes from its HTTP/WS actions and food supply; external direct store writes and mutations in other API processes are not subscription sources. Every change currently rechecks active views; spatial fanout and cross-process pub/sub are deferred until needed for measured load.
+
+The client reconnects and receives a fresh snapshot after a lost connection; it never replays pending commands. Lost mutation responses are reported as uncertain, so inspect position/inventory before repeating an action. Unsaved document text survives pushed state updates and conflicts while alive. Death clears the draft and closes the editor and its confirmation. Closing/reloading the page prompts before discarding unsaved text; drafts are not persisted after closing it. Copies use the saved document version.
+
+```sh
+npm run check:web
+npm run build:web
+# With the API running:
+HOST=127.0.0.1 PORT=5173 npm start --workspace frontend
+```
+
+Production runs the standard Node adapter's `frontend/build/index.js`. Serve both frontend and world server over HTTPS, forward WebSocket upgrades to the world server, and keep both on the same site (for example `play.example.com` and `world.example.com`) for the server's HTTP-only, SameSite=Strict session cookie. HTTPS frontend origins make that cookie Secure. Browser auth responses omit the token; no token is stored in JavaScript or localStorage. Use the same hostname in local development too (`127.0.0.1` on both ports). No deployment is performed by these commands.
+
+The frontend shares the root npm lockfile. `npm run check` includes frontend checks; builds are separate.
+
+### WebSocket protocol
+
+Browsers connect directly to the world server's `/socket` with its HTTP-only session cookie and an allowed Origin. A missing or expired cookie closes with code 4001 so the interface shows sign-in. Headless clients connect with `X-Player-Id` and `Authorization: Bearer ...` headers. The server authenticates before sending `{type:"state",current:{player,documents,foodCapacity},view:{tiles,bounds}}` and pushes further changed snapshots. Only public Player fields and local ground metadata are included.
+
+Send `{id:"<request UUID>",command:"move",body:{from:{x,y},dx:1,dy:0}}`. Command names match the HTTP paths below without their leading slash. Only gameplay/document commands and `auth/logout` are accepted; signup/login remain HTTP. Each reply is `{type:"result",id,result}` or `{type:"result",id,status,error,uncertain}`. Invalid envelopes close the connection; command validation failures retain the request ID. Incoming command messages are limited to 1 MiB, one command runs per connection at a time, and slow consumers disconnect rather than accumulating an unbounded queue. Request IDs correlate replies; they are not durable command receipts. Heartbeat pings detect broken links; session replacement/logout closes the connection with code 4001.
 
 ## Headless client and API
 
@@ -99,6 +139,8 @@ Schema validation failures return HTTP 400 with `{error:"invalid_input"}`; submi
 
 ## Durability, backup and restore
 
+Avatar image bytes live in RustFS and are **not included** in the SQL/Valkey backup below. Back up and restore the RustFS volume separately alongside the SQL avatar references.
+
 The initial contract is one standalone Valkey primary with noeviction, AOF appendfsync always, and a checked local `WAITAOF` before acknowledging mutations. PostgreSQL writes use synchronous_commit on. Actions plan their complete effects, validate state/types, then update only changed fields in one Lua execution. A failed command compensates fields already written; unsuccessful compensation quarantines the authority. Startup audits references, occupancy and conserved counters before serving actions. No automatic replica promotion/failover is configured.
 
 The one-row SQL `world_storage` metadata and Valkey `meta.authorityId` bind the two stores. This is storage identity, not another gameplay entity or world prefix. Once initialized, an empty/mismatched Valkey target is refused instead of silently creating a replacement world against existing accounts; restore a matching pair.
@@ -137,6 +179,6 @@ SIGKILL/AOF recovery and a complete PostgreSQL-plus-Valkey restore are tested. D
 
 Valkey keys are `p:<player UUID>` hashes, `g:<x>,<y>` hashes, `pd:<player UUID>` inventory SETs, `docrefs`, and `meta`. UUIDs come from PostgreSQL. No `{world}` prefix or separate per-property keys are used. Health/food/coordinates use validated safe integers; metadata persists bounds, counters, seed/PRNG and supply timing. Initial balance remains 50 carried food, 100 per ground pile and one health per movement/attack.
 
-The local Valkey container has a 512-MiB allocation limit. This is a development allocation, not an MMO capacity claim. No frontend or production deployment is included. See TODO.md for remaining verification, capacity, playtesting and tuning.
+The local Valkey container has a 512-MiB allocation limit. This is a development allocation, not an MMO capacity claim. A SvelteKit browser client is included; production deployment is not. See TODO.md for remaining verification, capacity, playtesting and tuning.
 
-Node runs erasable TypeScript directly; `tsc --noEmit` checks types separately. TypeORM uses [EntitySchemas](https://typeorm.io/docs/entity/separating-entity-definition/) without decorators or custom entity classes. [Express 5](https://expressjs.com/en/api/) handles HTTP routing and JSON parsing; [Zod](https://zod.dev/api) validates the inputs. `npm run format` applies Prettier; `npm run check` checks formatting, types and unit tests. No frontend is included. See [Node TypeScript support](https://nodejs.org/docs/latest-v24.x/api/typescript.html).
+Node runs erasable TypeScript directly; `tsc --noEmit` checks types separately. TypeORM uses [EntitySchemas](https://typeorm.io/docs/entity/separating-entity-definition/) without decorators or custom entity classes. [Express 5](https://expressjs.com/en/api/) handles HTTP routing and JSON parsing; [Zod](https://zod.dev/api) validates the inputs. `npm run format` applies Prettier; `npm run check` checks formatting, types and unit tests. See [Node TypeScript support](https://nodejs.org/docs/latest-v24.x/api/typescript.html).

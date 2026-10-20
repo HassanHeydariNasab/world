@@ -1,6 +1,24 @@
+import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { ApiError } from './errors.ts';
 import type { Actor, Stores } from './stores.ts';
+
+const changes = new WeakMap<Stores, EventEmitter>();
+export function onWorldChange(stores: Stores, listener: () => void) {
+  let events = changes.get(stores);
+  if (!events) {
+    events = new EventEmitter();
+    changes.set(stores, events);
+  }
+  events.on('change', listener);
+  return () => {
+    events.removeListener('change', listener);
+  };
+}
+
+export function notifyWorldChange(stores: Stores) {
+  changes.get(stores)?.emit('change');
+}
 
 export const worldScript = await readFile(new URL('./world.lua', import.meta.url), 'utf8');
 const readScript = worldScript.replace(/^#!lua\n/, '#!lua flags=no-writes\n');
@@ -55,12 +73,16 @@ async function evaluateScript(
   }
 }
 
-export function mutateWorld(
+export async function mutateWorld(
   stores: Stores,
   actor: Actor | undefined,
   action: Record<string, unknown>,
 ) {
-  return evaluateScript(stores, actor, action, false);
+  try {
+    return await evaluateScript(stores, actor, action, false);
+  } finally {
+    notifyWorldChange(stores);
+  }
 }
 export function queryWorld(stores: Stores, actor: Actor, action: Record<string, unknown>) {
   return evaluateScript(stores, actor, action, true);

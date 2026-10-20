@@ -25,3 +25,28 @@ test('liveness stays available when readiness fails; failures disclose no creden
   assert.equal((await fetch(base + '/players')).status, 404);
   assert.equal((await fetch(base + '/readyz', { method: 'POST' })).status, 404);
 });
+
+test('direct browser requests allow only the configured origin and credentialed preflights', async (t) => {
+  const server = createHealthServer(async () => {});
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const origin = process.env.FRONTEND_ORIGIN ?? 'http://127.0.0.1:5173';
+  const preflight = await fetch(base + '/avatar', {
+    method: 'OPTIONS',
+    headers: {
+      origin,
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'content-type',
+    },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+  assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+  assert.match(preflight.headers.get('access-control-allow-headers')!, /Content-Type/);
+  assert.equal(
+    (await fetch(base + '/healthz', { headers: { origin: 'https://other.invalid' } })).status,
+    403,
+  );
+});

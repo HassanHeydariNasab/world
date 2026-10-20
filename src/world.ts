@@ -1,3 +1,4 @@
+import { decoratePlayers } from './avatars.ts';
 import { randomBytes, randomInt } from 'node:crypto';
 import { Document, DocumentContent } from './database.ts';
 import { ApiError } from './errors.ts';
@@ -79,11 +80,21 @@ export async function createSession(stores: Stores, id: string, name = '') {
   );
   return { ...result, playerId: id, token };
 }
-export function getPlayer(stores: Stores, actor: Actor) {
-  return queryWorld(stores, actor, { type: 'me' });
+export async function getPlayer(stores: Stores, actor: Actor) {
+  const result = await queryWorld(stores, actor, { type: 'me' });
+  await decoratePlayers(stores, [result.player]);
+  return result;
 }
-export function getNearbyWorld(stores: Stores, actor: Actor, radius: number) {
-  return queryWorld(stores, actor, { type: 'view', radius: viewRadiusSchema.parse(radius) });
+export async function getNearbyWorld(stores: Stores, actor: Actor, radius: number) {
+  const result = await queryWorld(stores, actor, {
+    type: 'view',
+    radius: viewRadiusSchema.parse(radius),
+  });
+  await decoratePlayers(
+    stores,
+    result.tiles.flatMap((tile: any) => (tile.player ? [tile.player] : [])),
+  );
+  return result;
 }
 export function replenishFood(stores: Stores, now = Math.floor(Date.now() / 1000)) {
   return mutateWorld(stores, undefined, {
