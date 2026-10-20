@@ -21,16 +21,11 @@ local function load(key, kind)
     local t = redis.call('TYPE', key).ok
     if t ~= 'none' and t ~= kind then fail('invalid_state') end
     local value, old, loaded = {}, {}, {}
-    if key == 'docrefs' or kind == 'set' then
+    if kind == 'set' then
         setmetatable(value, {
             __index = function(tbl, field)
                 if loaded[field] then return nil end
-                local v
-                if kind == 'hash' then
-                    v = redis.call('HGET', key, field) or nil
-                else
-                    v = redis.call('SISMEMBER', key, field) == 1 and true or nil
-                end
+                local v = redis.call('SISMEMBER', key, field) == 1 and true or nil
                 loaded[field] = true; old[field] = v; rawset(tbl, field, v)
                 return v
             end,
@@ -43,11 +38,7 @@ local function load(key, kind)
         return value
     end
     local rows = redis.call('HGETALL', key)
-    if kind == 'hash' then
-        for i = 1, #rows, 2 do value[rows[i]] = rows[i + 1] end
-    else
-        for _, v in ipairs(rows) do value[v] = true end
-    end
+    for i = 1, #rows, 2 do value[rows[i]] = rows[i + 1] end
     for k, v in pairs(value) do old[k] = v end
     cache[key] = { kind = kind, value = value, old = old }
     return value
@@ -97,7 +88,6 @@ end
 local function papers(id)
     local result = {}
     for paper in pairs(allMembers('pd:' .. id)) do
-        if not h('docrefs')[paper] then fail('invalid_state') end
         result[#result + 1] = paper
     end
     table.sort(result)
@@ -105,9 +95,6 @@ local function papers(id)
 end
 local function mine(id, paper)
     if not members('pd:' .. id)[paper] then fail('not_carried') end
-    local ref = h('docrefs')[paper]
-    if not ref then fail('invalid_state') end
-    return ref
 end
 local function rand(lo, hi)
     rng = (rng * 48271) % 2147483647
@@ -398,7 +385,6 @@ local function run()
             p.food = str(int(p.food) + collected)
             dest.food = remainder > 0 and str(remainder) or nil
         elseif dest.contentId then
-            if not h('docrefs')[dest.contentId] then fail('invalid_state') end
             members('pd:' .. id)[dest.contentId] = true
             result.documentId = dest.contentId
             dest.contentId = nil
@@ -432,22 +418,15 @@ local function run()
         result.target = publicPlayer(a.targetId)
     elseif a.type == 'rename' then
         p.name = a.name
-    elseif a.type == 'documentCreate' or a.type == 'documentCopy' then
-        if a.type == 'documentCopy' then
-            if mine(id, a.id) ~= a.expectedRef then fail('stale_document') end
-        end
-        if h('docrefs')[a.newId] then fail('already_exists') end
-        h('docrefs')[a.newId] = a.newRef
+    elseif a.type == 'documentCreate' then
+        if members('pd:' .. id)[a.newId] then fail('already_exists') end
         members('pd:' .. id)[a.newId] = true
-        result.id = a.newId; result.contentRef = a.newRef
+        result.id = a.newId
     elseif a.type == 'documentRead' or a.type == 'documentEdit' or a.type == 'documentDelete' or a.type == 'documentDrop' then
-        local ref = mine(id, a.id)
-        if a.expectedRef and a.expectedRef ~= ref then fail('stale_document') end
-        result.id = a.id; result.contentRef = ref
-        if a.type == 'documentEdit' then
-            h('docrefs')[a.id] = a.newRef; result.contentRef = a.newRef
-        elseif a.type == 'documentDelete' then
-            members('pd:' .. id)[a.id] = nil; h('docrefs')[a.id] = nil
+        mine(id, a.id)
+        result.id = a.id
+        if a.type == 'documentDelete' then
+            members('pd:' .. id)[a.id] = nil
         elseif a.type == 'documentDrop' then
             local g = ground(int(p.x), int(p.y))
             if g.food or g.contentId then fail('ground_full') end
@@ -479,7 +458,6 @@ for key, entry in pairs(cache) do
         end
     end
     if #changes > 0 then
-        -- Hashes here have at most a handful of fields, except docrefs; chunk large edits.
         for i = 1, #changes, 64 do
             local cmd = { 'HSET', key }
             for j = i, math.min(i + 63, #changes) do cmd[#cmd + 1] = changes[j] end

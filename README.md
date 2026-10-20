@@ -86,7 +86,7 @@ The Avatar button uploads JPEG, PNG or WebP images up to 2 MiB. The API validate
 
 All gameplay commands and document reads travel over the socket. The server pushes the player's state and 8-tile local view after world mutations, only sending a subscription when its snapshot changes. There is no browser polling or manual refresh. The current single-process API publishes changes from its HTTP/WS actions and food supply; external direct store writes and mutations in other API processes are not subscription sources. Every change currently rechecks active views; spatial fanout and cross-process pub/sub are deferred until needed for measured load.
 
-The client reconnects and receives a fresh snapshot after a lost connection; it never replays pending commands. Lost mutation responses are reported as uncertain, so inspect position/inventory before repeating an action. Unsaved document text survives pushed state updates and conflicts while alive. Automatic respawn clears the draft and closes the editor and its confirmation. Closing/reloading the page prompts before discarding unsaved text; drafts are not persisted after closing it. Copies use the saved document version.
+The client reconnects and receives a fresh snapshot after a lost connection; it never replays pending commands. Lost mutation responses are reported as uncertain, so inspect position/inventory before repeating an action. Unsaved document text survives pushed state updates while alive. Automatic respawn clears the draft and closes the editor and its confirmation. Closing/reloading the page prompts before discarding unsaved text; drafts are not persisted after closing it.
 
 ```sh
 npm run check:web
@@ -146,10 +146,9 @@ POST bodies contain the fields below, without a `type` field. The CLI still acce
 | `POST /attack`           | Adjacent living `targetId`; both participants lose one health    | `attack`         |
 | `POST /rename`           | Arbitrary `name`                                                 | `rename`         |
 | `POST /auth/logout`      | `{}`                                                             | `logout`         |
-| `POST /documents/create` | Arbitrary `content`, including empty text                        | `documentCreate` |
+| `POST /documents/create` | `content`: empty text through 4 MiB of UTF-8                     | `documentCreate` |
 | `POST /documents/read`   | Carried document `id`                                            | `documentRead`   |
-| `POST /documents/edit`   | `id`, current `expectedRef`, new `content`                       | `documentEdit`   |
-| `POST /documents/copy`   | `id`, current `expectedRef`; creates a distinct document UUID    | `documentCopy`   |
+| `POST /documents/edit`   | `id`, new `content` (at most 4 MiB of UTF-8)                     | `documentEdit`   |
 | `POST /documents/delete` | Carried document `id`                                            | `documentDelete` |
 | `POST /documents/drop`   | Carried document `id`                                            | `documentDrop`   |
 
@@ -162,7 +161,7 @@ Example CLI inputs (replace the move's source with the position from `me`):
 {"type":"documentCreate","content":"I will exchange food for guard duty."}
 ```
 
-Create/read responses include document `id` and `contentRef`; use that reference for edit/copy conflict checks. The carrier may read/edit/copy/delete/drop any carried paper, regardless of who created it. Drop at the current tile, leave, and let another Player enter to exchange food or documents. Food and documents never collect while standing still. No chat, bank permissions, guaranteed payment, online state, or gameplay command queue is added.
+Create responses include document `id`; reads return `id` and `content`. Edits update that document's single SQL row, with no version field or expected reference. Concurrent edits serialize and the last committed edit wins. The carrier may read/edit/delete/drop any carried paper, regardless of who created it. There is no duplicate/copy action. Content is limited to 4 MiB (4,194,304 UTF-8 bytes), including empty text. Drop at the current tile, leave, and let another Player enter to exchange food or documents. Food and documents never collect while standing still. No chat, bank permissions, guaranteed payment, online state, or gameplay command queue is added.
 
 Schema validation failures return HTTP 400 with `{error:"invalid_input"}`; submitted values and Zod issue details are omitted. Environment configuration is validated with Zod and reports only the invalid variable name. Invalid commands change nothing. HTTP 409 means the current action context cannot proceed; 401 means the token is stale/invalid. A 503 with `uncertain:true`, a timeout, or lost connection requires state inspection before retrying; the server never automatically replays moves, attacks or document publications.
 
@@ -174,7 +173,9 @@ The initial contract is one standalone Valkey primary with noeviction, AOF appen
 
 The one-row SQL `world_storage` metadata and Valkey `meta.authorityId` bind the two stores. This is storage identity, not another gameplay entity or world prefix. Once initialized, an empty/mismatched Valkey target is refused instead of silently creating a replacement world against existing accounts; restore a matching pair.
 
-Text/identity rows commit in PostgreSQL before a carrier/session-validated reference publication in Valkey. Edits compare the expected reference; copies share immutable text until edited. Deletion unlinks the Item. Unreachable SQL rows are deliberately retained, including failed publications and older edits; there is no unsafe automatic garbage collection or secure-erasure promise. Monitor storage growth when planning capacity.
+Each document stores `id` and mutable `content` in PostgreSQL's `documents` table. Creation commits that row before carrier/session-validated inventory publication in Valkey. Edits use a SQL row lock and revalidate session/custody/maintenance before committing; a rejected action rolls back the text update. Backups fence world writes and lock the document table to drain pending edits. Deletion unlinks the Item; failed creations and deleted SQL rows remain retained, with no automatic garbage collection or secure-erasure promise.
+
+The automatic TypeORM storage migration uses the connected paired Valkey store to merge each document's current text into its identity row. It preserves IDs and existing copied documents, audits custody, and removes the old `document_content` table, text history and `docrefs` index. Missing text or existing content above 4 MiB fails the migration without truncation and leaves the world fenced for inspection/retry. Stop the previous server before upgrading, and take a paired backup with the previous release first. Earlier backups require the matching previous release to restore before upgrading; the migration cannot reconstruct removed history.
 
 ```sh
 npm run backup -- backups/first-snapshot
@@ -202,11 +203,11 @@ SIGKILL/AOF recovery and a complete PostgreSQL-plus-Valkey restore are tested. D
 - `src/auth.ts`, `src/passwords.ts`: plain signup/login functions and salted bcrypt.
 - `src/server.ts`, `src/main.ts`: Express routes, resource backpressure, readiness and lifecycle.
 - `src/recovery.ts`, `scripts/recovery.ts`: coordinated backups and empty-target restore.
-- `migrations/`: timestamped TypeORM migrations with `up`/`down` methods for the PostgreSQL account/document schema, applied automatically on database initialization. Immutable document text is currently an application contract, not a SQL update permission/trigger.
+- `migrations/`: individually imported TypeORM migrations applied automatically on database initialization. The document merge receives the paired Valkey connection because the legacy text mapping lives there.
 - `test/`: configuration/HTTP checks and separate real-store integration checks.
 - [Specification](World_System_Specification.md), [schema and research](REDIS_DESIGN.md), [task tracker](TODO.md).
 
-Valkey keys are `p:<player UUID>` hashes, `g:<x>,<y>` hashes, `pd:<player UUID>` inventory SETs, `docrefs`, and `meta`. UUIDs come from PostgreSQL. No `{world}` prefix or separate per-property keys are used. Health/food/coordinates use validated safe integers; metadata persists bounds, counters, seed/PRNG and supply timing. Initial balance remains 50 carried food, 100 per ground pile and one health per movement/attack.
+Valkey keys are `p:<player UUID>` hashes, `g:<x>,<y>` hashes, `pd:<player UUID>` inventory SETs, and `meta`. UUIDs come from PostgreSQL. No `{world}` prefix or separate per-property keys are used. Health/food/coordinates use validated safe integers; metadata persists bounds, counters, seed/PRNG and supply timing. Initial balance remains 50 carried food, 100 per ground pile and one health per movement/attack.
 
 The local Valkey container has a 512-MiB allocation limit. This is a development allocation, not an MMO capacity claim. A SvelteKit browser client is included; production deployment is not. See TODO.md for remaining verification, capacity, playtesting and tuning.
 

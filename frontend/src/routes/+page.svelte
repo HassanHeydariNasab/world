@@ -10,7 +10,6 @@
     ArrowBigDown,
     FileText,
     Plus,
-    StickyNotes,
     Trash2,
     Save,
     RotateCcw,
@@ -51,7 +50,6 @@
   let paper = $state<Paper | null>(null);
   let draft = $state('');
   let editorOpen = $state(false);
-  let paperStale = $state(false);
   let deleteConfirm = $state(false);
   let avatarInput = $state<HTMLInputElement>();
   let connection: WorldConnection | undefined;
@@ -65,7 +63,6 @@
       paper = null;
       draft = '';
       editorOpen = false;
-      paperStale = false;
       deleteConfirm = false;
       selected = null;
     }
@@ -138,7 +135,6 @@
   }
   function showError(cause: unknown) {
     error = errorMessage(cause);
-    if (cause instanceof RequestError && cause.code === 'stale_document') paperStale = true;
   }
   async function authenticate(event: SubmitEvent) {
     event.preventDefault();
@@ -213,7 +209,6 @@
     if (dirty && !window.confirm('Discard unsaved text?')) return;
     paper = null;
     draft = '';
-    paperStale = false;
     deleteConfirm = false;
     editorOpen = true;
   }
@@ -223,22 +218,22 @@
     if (result && current && current.player.health > 0) {
       paper = result as Paper;
       draft = paper.content;
-      paperStale = false;
       editorOpen = true;
       deleteConfirm = false;
     }
   }
   async function savePaper() {
     const savedContent = draft;
+    if (new TextEncoder().encode(savedContent).length > 4 * 1024 * 1024) {
+      error = 'Document content must be at most 4 MiB of UTF-8 text.';
+      return;
+    }
     const result = await act(
       paper ? 'documents/edit' : 'documents/create',
-      paper
-        ? { id: paper.id, expectedRef: paper.contentRef, content: savedContent }
-        : { content: savedContent },
+      paper ? { id: paper.id, content: savedContent } : { content: savedContent },
     );
     if (result && current && current.player.health > 0) {
-      paper = { id: result.id, contentRef: result.contentRef, content: savedContent };
-      paperStale = false;
+      paper = { id: result.id, content: savedContent };
     }
   }
   async function releasePaper(remove: boolean) {
@@ -479,21 +474,9 @@
                       title="Save"
                       disabled={locked ||
                         !alive ||
-                        paperStale ||
                         (!!paper && !current.documents.includes(paper.id))}
                       onclick={savePaper}><Save size={16} /></button
                     >{#if paper}<button
-                        class="icon-button"
-                        aria-label="Copy saved document"
-                        title="Copy saved document"
-                        disabled={locked ||
-                          !alive ||
-                          paperStale ||
-                          !current.documents.includes(paper.id)}
-                        onclick={() =>
-                          act('documents/copy', { id: paper?.id, expectedRef: paper?.contentRef })}
-                        ><StickyNotes size={16} /></button
-                      ><button
                         class="icon-button"
                         aria-label="Drop document"
                         title="Drop document"

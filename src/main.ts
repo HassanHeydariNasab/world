@@ -7,13 +7,13 @@ import { createHealthServer } from './server.ts';
 import { initializeWorld, replenishFood } from './world.ts';
 
 const config = readConfig();
-const postgres = createDatabase(config.databaseUrl);
 const valkey = createClient({
   url: config.valkeyUrl,
   disableOfflineQueue: true,
   socket: { connectTimeout: 3000, reconnectStrategy: false },
 });
 valkey.on('error', () => console.error('Valkey connection error'));
+const postgres = createDatabase(config.databaseUrl, valkey);
 const stores = { sql: postgres, valkey, halted: false, avatars: createAvatarStorage() };
 
 async function checkReady() {
@@ -46,10 +46,10 @@ async function closeStores() {
 }
 
 try {
-  await postgres.initialize();
   await valkey.connect();
-  await checkReady();
+  await postgres.initialize();
   await initializeWorld(stores);
+  await checkReady();
   server.listen(config.port, config.host);
   await once(server, 'listening');
   console.log(`World server listening at http://${config.host}:${config.port}`);

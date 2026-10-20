@@ -1,6 +1,11 @@
 import 'reflect-metadata';
-import { fileURLToPath } from 'node:url';
 import { DataSource, EntitySchema } from 'typeorm';
+import { Initial1792368000000 } from '../migrations/1792368000000-Initial.ts';
+import { EmailIdentity1792368000001 } from '../migrations/1792368000001-EmailIdentity.ts';
+import { AuthorityIdentity1792368000002 } from '../migrations/1792368000002-AuthorityIdentity.ts';
+import { PlayerAvatar1792454400000 } from '../migrations/1792454400000-PlayerAvatar.ts';
+import { mergeDocumentsMigration } from '../migrations/1792454400001-MergeDocuments.ts';
+import type { Valkey } from './stores.ts';
 
 export const Account = new EntitySchema<{ id: string; email: string; password_hash: string }>({
   name: 'Account',
@@ -11,26 +16,27 @@ export const Account = new EntitySchema<{ id: string; email: string; password_ha
     password_hash: { type: 'text' },
   },
 });
-export const Document = new EntitySchema<{ id: string }>({
+export const Document = new EntitySchema<{ id: string; content: string }>({
   name: 'Document',
   tableName: 'documents',
-  columns: { id: { type: 'uuid', primary: true, generated: 'uuid' } },
-});
-export const DocumentContent = new EntitySchema<{ content_ref: string; content: string }>({
-  name: 'DocumentContent',
-  tableName: 'document_content',
   columns: {
-    content_ref: { type: 'uuid', primary: true, generated: 'uuid' },
+    id: { type: 'uuid', primary: true, generated: 'uuid' },
     content: { type: 'text' },
   },
 });
 
-export function createDatabase(url: string) {
+export function createDatabase(url: string, valkey?: Valkey) {
   return new DataSource({
     type: 'postgres',
     url,
-    entities: [Account, Document, DocumentContent],
-    migrations: [fileURLToPath(new URL('../migrations/*.ts', import.meta.url))],
+    entities: [Account, Document],
+    migrations: [
+      Initial1792368000000,
+      EmailIdentity1792368000001,
+      AuthorityIdentity1792368000002,
+      PlayerAvatar1792454400000,
+      mergeDocumentsMigration(valkey),
+    ],
     migrationsRun: true,
     synchronize: false,
     extra: {

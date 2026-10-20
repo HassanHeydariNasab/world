@@ -17,7 +17,7 @@ const state = {
 };
 
 test(
-  'socket commands use no fetch, correlate conflicts, and reconnect without replaying lost writes',
+  'socket commands use no fetch, correlate errors, and reconnect without replaying lost writes',
   { timeout: 8000 },
   async (t) => {
     const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -39,8 +39,8 @@ test(
             JSON.stringify({
               type: 'result',
               id: message.id,
-              status: 409,
-              error: 'stale_document',
+              status: 403,
+              error: 'not_carried',
             }),
           );
       });
@@ -66,8 +66,8 @@ test(
       connection.command('documents/edit', {}),
       (error: unknown) =>
         error instanceof RequestError &&
-        error.code === 'stale_document' &&
-        error.status === 409 &&
+        error.code === 'not_carried' &&
+        error.status === 403 &&
         !error.uncertain,
     );
     await assert.rejects(

@@ -12,6 +12,8 @@ import {
   positionSchema,
   emptyInputSchema,
   createDocumentInputSchema,
+  editDocumentInputSchema,
+  documentContentSchema,
 } from '../src/validation.ts';
 
 test('validate canonical Players and the three Item forms, without count limits', () => {
@@ -86,4 +88,21 @@ test('Zod schemas keep strict shapes, safe integer limits and normalized UUIDs',
   );
   assert.equal(emptyInputSchema.safeParse({ health: 100 }).success, false);
   assert.equal(createDocumentInputSchema.parse({ content: 'x'.repeat(8193) }).content.length, 8193);
+});
+
+test('document content is limited to 4 MiB of UTF-8 bytes, with no version field', () => {
+  for (const content of [
+    'x'.repeat(4 * 1024 * 1024),
+    '🌍'.repeat(1024 * 1024),
+    '\x01'.repeat(4 * 1024 * 1024),
+  ]) {
+    assert.equal(documentContentSchema.parse(content), content);
+    assert.equal(documentContentSchema.safeParse(content + 'x').success, false);
+  }
+  assert.equal(documentContentSchema.safeParse('\0').success, false);
+  assert.equal(
+    editDocumentInputSchema.safeParse({ id: randomUUID(), content: '', expectedRef: randomUUID() })
+      .success,
+    false,
+  );
 });

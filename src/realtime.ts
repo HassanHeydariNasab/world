@@ -2,7 +2,7 @@ import type { Server } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z, ZodError } from 'zod';
 import { ApiError } from './errors.ts';
-import { emptyInputSchema, uuidSchema } from './validation.ts';
+import { emptyInputSchema, uuidSchema, documentRequestLimit } from './validation.ts';
 import { requestActor } from './session.ts';
 import { onWorldChange } from './valkey.ts';
 import type { Actor, Stores } from './stores.ts';
@@ -21,7 +21,6 @@ const commands = {
   'documents/create': world.createDocument,
   'documents/read': world.readDocument,
   'documents/edit': world.editDocument,
-  'documents/copy': world.copyDocument,
   'documents/delete': world.deleteDocument,
   'documents/drop': world.dropDocument,
 };
@@ -32,7 +31,7 @@ const messageSchema = z.strictObject({
 });
 
 export function attachRealtime(server: Server, stores: Stores, frontendOrigin: string) {
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: documentRequestLimit });
   const updates = new Set<() => void>();
   // shortcut: recheck subscribed views per change; add spatial fanout when measured load needs it.
   const unsubscribe = onWorldChange(stores, () => {

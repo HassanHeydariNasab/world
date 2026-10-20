@@ -5,6 +5,11 @@ export const nonnegativeIntegerSchema = integerSchema.min(0);
 export const textSchema = z
   .string()
   .refine((value) => !value.includes('\0') && value.isWellFormed());
+export const documentContentSchema = textSchema.refine(
+  (value) => Buffer.byteLength(value, 'utf8') <= 4 * 1024 * 1024,
+);
+// JSON can encode each content byte as six ASCII bytes, plus command metadata.
+export const documentRequestLimit = 6 * 4 * 1024 * 1024 + 1024;
 export const uuidSchema = z.guid().toLowerCase();
 export const positionSchema = z.strictObject({ x: integerSchema, y: integerSchema });
 export const emptyInputSchema = z.strictObject({});
@@ -34,13 +39,13 @@ export function itemSchema(groundCapacity: number) {
     }),
     z.strictObject({
       food: z.literal(0),
-      content: textSchema,
+      content: documentContentSchema,
       playerId: z.null(),
       position: positionSchema,
     }),
     z.strictObject({
       food: z.literal(0),
-      content: textSchema,
+      content: documentContentSchema,
       playerId: uuidSchema,
       position: z.null(),
     }),
@@ -57,10 +62,11 @@ export const moveInputSchema = z
 export const foodInputSchema = z.strictObject({ amount: integerSchema.min(1) });
 export const attackInputSchema = z.strictObject({ targetId: uuidSchema });
 export const renameInputSchema = z.strictObject({ name: textSchema });
-export const createDocumentInputSchema = z.strictObject({ content: textSchema });
+export const createDocumentInputSchema = z.strictObject({ content: documentContentSchema });
 export const documentInputSchema = z.strictObject({ id: uuidSchema });
-export const copyDocumentInputSchema = documentInputSchema.extend({ expectedRef: uuidSchema });
-export const editDocumentInputSchema = copyDocumentInputSchema.extend({ content: textSchema });
+export const editDocumentInputSchema = documentInputSchema.extend({
+  content: documentContentSchema,
+});
 
 // bcrypt accepts only the first 72 bytes; reject longer inputs instead of truncating them.
 export const bcryptInputSchema = textSchema.refine((value) => Buffer.byteLength(value) <= 72);

@@ -7,7 +7,7 @@ import type { ErrorRequestHandler, RequestHandler, Request, Response } from 'exp
 import { attachRealtime } from './realtime.ts';
 import { signup, login } from './auth.ts';
 import { ApiError } from './errors.ts';
-import { emptyInputSchema } from './validation.ts';
+import { emptyInputSchema, documentRequestLimit } from './validation.ts';
 import { cookieName, requestActor as actor } from './session.ts';
 import type { Stores } from './stores.ts';
 import {
@@ -22,7 +22,6 @@ import {
   createDocument,
   readDocument,
   editDocument,
-  copyDocument,
   deleteDocument,
   dropDocument,
   plantFarms,
@@ -113,13 +112,13 @@ export function createHealthServer(
         })
         .send(body);
     });
-    const json: RequestHandler[] = [
+    const json = (limit = 1024 * 1024): RequestHandler[] => [
       (request: Request, _response: express.Response, next: express.NextFunction) => {
         if (!request.is('application/json')) throw new ApiError(415, 'json_required');
         next();
       },
       express.json({
-        limit: '1mb',
+        limit,
         verify: (_request, _response, buffer) => {
           try {
             new TextDecoder('utf-8', { fatal: true }).decode(buffer);
@@ -139,16 +138,16 @@ export function createHealthServer(
           throw new ApiError(401, 'unauthorized');
         next();
       },
-      json,
+      json(),
       async (req: Request, res: Response) => {
         emptyInputSchema.parse(req.body);
         res.json(await plantFarms(stores));
       },
     );
-    app.post('/auth/signup', json, async (req: Request, res: Response) => {
+    app.post('/auth/signup', json(), async (req: Request, res: Response) => {
       sendSession(req, res, await signup(stores, req.body));
     });
-    app.post('/auth/login', json, async (req: Request, res: Response) => {
+    app.post('/auth/login', json(), async (req: Request, res: Response) => {
       sendSession(req, res, await login(stores, req.body));
     });
     function sendSession(req: Request, res: Response, result: Awaited<ReturnType<typeof login>>) {
@@ -171,43 +170,44 @@ export function createHealthServer(
     app.get('/view', async (req: Request, res: Response) => {
       res.json(await getNearbyWorld(stores, actor(req), Number(req.query.radius ?? '8')));
     });
-    app.post('/move', json, async (req: Request, res: Response) => {
+    app.post('/move', json(), async (req: Request, res: Response) => {
       res.json(await movePlayer(stores, actor(req), req.body));
     });
-    app.post('/eat', json, async (req: Request, res: Response) => {
+    app.post('/eat', json(), async (req: Request, res: Response) => {
       res.json(await eatFood(stores, actor(req), req.body));
     });
-    app.post('/drop-food', json, async (req: Request, res: Response) => {
+    app.post('/drop-food', json(), async (req: Request, res: Response) => {
       res.json(await dropFood(stores, actor(req), req.body));
     });
-    app.post('/attack', json, async (req: Request, res: Response) => {
+    app.post('/attack', json(), async (req: Request, res: Response) => {
       res.json(await attackPlayer(stores, actor(req), req.body));
     });
-    app.post('/rename', json, async (req: Request, res: Response) => {
+    app.post('/rename', json(), async (req: Request, res: Response) => {
       res.json(await renamePlayer(stores, actor(req), req.body));
     });
-    app.post('/auth/logout', json, async (req: Request, res: Response) => {
+    app.post('/auth/logout', json(), async (req: Request, res: Response) => {
       emptyInputSchema.parse(req.body);
       const result = await logout(stores, actor(req));
       res.clearCookie(cookieName, { path: '/' });
       res.json(result);
     });
-    app.post('/documents/create', json, async (req: Request, res: Response) => {
-      res.json(await createDocument(stores, actor(req), req.body));
-    });
-    app.post('/documents/read', json, async (req: Request, res: Response) => {
+    app.post(
+      '/documents/create',
+      json(documentRequestLimit),
+      async (req: Request, res: Response) => {
+        res.json(await createDocument(stores, actor(req), req.body));
+      },
+    );
+    app.post('/documents/read', json(), async (req: Request, res: Response) => {
       res.json(await readDocument(stores, actor(req), req.body));
     });
-    app.post('/documents/edit', json, async (req: Request, res: Response) => {
+    app.post('/documents/edit', json(documentRequestLimit), async (req: Request, res: Response) => {
       res.json(await editDocument(stores, actor(req), req.body));
     });
-    app.post('/documents/copy', json, async (req: Request, res: Response) => {
-      res.json(await copyDocument(stores, actor(req), req.body));
-    });
-    app.post('/documents/delete', json, async (req: Request, res: Response) => {
+    app.post('/documents/delete', json(), async (req: Request, res: Response) => {
       res.json(await deleteDocument(stores, actor(req), req.body));
     });
-    app.post('/documents/drop', json, async (req: Request, res: Response) => {
+    app.post('/documents/drop', json(), async (req: Request, res: Response) => {
       res.json(await dropDocument(stores, actor(req), req.body));
     });
   }

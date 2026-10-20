@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import type { DataSource } from 'typeorm';
 import { RESP_TYPES } from 'redis';
 import { integerSchema, uuidSchema, playerSchema } from './validation.ts';
+import { documentMigrationFence } from '../migrations/1792454400001-MergeDocuments.ts';
 import type { Valkey } from './stores.ts';
 
 const exec = promisify(execFile);
@@ -27,7 +28,7 @@ function pgConnection(databaseUrl: string) {
   return { url: url.toString(), env: { ...process.env, PGPASSWORD: password } };
 }
 
-export async function auditWorld(sql: DataSource, client: Valkey) {
+export async function auditWorld(sql: Pick<DataSource, 'query'>, client: Valkey) {
   const meta = await client.hGetAll('meta');
   assert.equal(meta.version, '1');
   assert(!meta.halted, 'Authority is quarantined; use a known-good backup');
@@ -70,7 +71,8 @@ export async function auditWorld(sql: DataSource, client: Valkey) {
       if (seen.has(key)) continue;
       seen.add(key);
       assert.equal(await client.pTTL(key), -1, `Authoritative TTL: ${key}`);
-      if (key === 'meta' || key === 'docrefs') continue;
+      if (key === 'meta' || (key === 'docrefs' && meta.maintenance === documentMigrationFence))
+        continue;
       if (key.startsWith('p:')) {
         const id = uuidSchema.parse(key.slice(2)),
           raw = await client.hGetAll(key);
@@ -135,40 +137,25 @@ export async function auditWorld(sql: DataSource, client: Valkey) {
     }
   }
   await verifyPlayerIds();
-  const refsSeen = new Set<string>();
-  for await (const batch of client.hScanIterator('docrefs', { COUNT: 1000 })) {
-    const entries = [
-      ...new Map(
-        batch.filter((entry) => !refsSeen.has(entry.field)).map((entry) => [entry.field, entry]),
-      ).values(),
-    ];
-    const ids = [...new Set(entries.map((entry) => uuidSchema.parse(entry.field)))];
-    const refs = [...new Set(entries.map((entry) => uuidSchema.parse(entry.value)))];
-    if (!ids.length) continue;
-    assert.equal(
-      (await sql.query('SELECT id FROM documents WHERE id=ANY($1::uuid[])', [ids])).length,
-      ids.length,
-    );
+  const ids = [...locations.keys()];
+  for (let start = 0; start < ids.length; start += 1000) {
+    const batch = ids.slice(start, start + 1000);
     assert.equal(
       (
         await sql.query(
-          'SELECT content_ref FROM document_content WHERE content_ref=ANY($1::uuid[])',
-          [refs],
+          'SELECT id FROM documents WHERE id=ANY($1::uuid[]) AND octet_length(content) <= 4194304',
+          [batch],
         )
       ).length,
-      refs.length,
+      batch.length,
+      'Documents without SQL content',
     );
-    for (const entry of entries) {
-      assert(locations.delete(entry.field));
-      refsSeen.add(entry.field);
-    }
   }
-  assert.equal(locations.size, 0, 'Documents without SQL reference');
   assert.equal(integerSchema.min(0).parse(Number(meta.players)), players);
   assert.equal(integerSchema.min(0).parse(Number(meta.totalFood)), food);
   assert.equal(integerSchema.parse(Number(meta.sumX)), sumX);
   assert.equal(integerSchema.parse(Number(meta.sumY)), sumY);
-  return { players, food, documents: refsSeen.size };
+  return { players, food, documents: locations.size };
 }
 
 export async function backup(
@@ -183,46 +170,49 @@ export async function backup(
   if (!(await client.hSetNX('meta', 'maintenance', owner)))
     throw new Error('World already in maintenance');
   try {
-    const summary = await auditWorld(sql, client);
-    const connection = pgConnection(databaseUrl);
-    const pgPath = join(directory, 'postgres.dump'),
-      valkeyPath = join(directory, 'valkey.jsonl');
-    await exec('pg_dump', ['--dbname', connection.url, '--format=custom', '--file', pgPath], {
-      env: connection.env,
-    });
-    await chmod(pgPath, 0o600);
-    const file = await open(valkeyPath, 'wx', 0o600);
-    const seen = new Set<string>();
-    const binary = client.withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer });
-    try {
-      for await (const batch of client.scanIterator({ COUNT: 1000 })) {
-        for (const key of batch) {
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const dump = await binary.dump(key);
-          assert(Buffer.isBuffer(dump), 'World changed while snapshotting');
-          await file.writeFile(JSON.stringify({ key, value: dump.toString('base64') }) + '\n');
+    return await sql.transaction(async (manager) => {
+      await manager.query('LOCK TABLE documents IN SHARE MODE');
+      const summary = await auditWorld(sql, client);
+      const connection = pgConnection(databaseUrl);
+      const pgPath = join(directory, 'postgres.dump'),
+        valkeyPath = join(directory, 'valkey.jsonl');
+      await exec('pg_dump', ['--dbname', connection.url, '--format=custom', '--file', pgPath], {
+        env: connection.env,
+      });
+      await chmod(pgPath, 0o600);
+      const file = await open(valkeyPath, 'wx', 0o600);
+      const seen = new Set<string>();
+      const binary = client.withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer });
+      try {
+        for await (const batch of client.scanIterator({ COUNT: 1000 })) {
+          for (const key of batch) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const dump = await binary.dump(key);
+            assert(Buffer.isBuffer(dump), 'World changed while snapshotting');
+            await file.writeFile(JSON.stringify({ key, value: dump.toString('base64') }) + '\n');
+          }
         }
+        await file.sync();
+      } finally {
+        await file.close();
       }
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await writeFile(
-      join(directory, 'manifest.json'),
-      JSON.stringify(
-        {
-          format: 1,
-          summary,
-          postgres: await checksum(pgPath),
-          valkey: await checksum(valkeyPath),
-        },
-        null,
-        2,
-      ) + '\n',
-      { flag: 'wx', mode: 0o600 },
-    );
-    return summary;
+      await writeFile(
+        join(directory, 'manifest.json'),
+        JSON.stringify(
+          {
+            format: 1,
+            summary,
+            postgres: await checksum(pgPath),
+            valkey: await checksum(valkeyPath),
+          },
+          null,
+          2,
+        ) + '\n',
+        { flag: 'wx', mode: 0o600 },
+      );
+      return summary;
+    });
   } finally {
     await client.eval(
       `if redis.call('HGET','meta','maintenance') == ARGV[1] then return redis.call('HDEL','meta','maintenance') end return 0`,

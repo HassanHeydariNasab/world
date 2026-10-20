@@ -36,7 +36,6 @@ const routes: Record<string, string> = {
   documentCreate: '/documents/create',
   documentRead: '/documents/read',
   documentEdit: '/documents/edit',
-  documentCopy: '/documents/copy',
   documentDelete: '/documents/delete',
   documentDrop: '/documents/drop',
 };

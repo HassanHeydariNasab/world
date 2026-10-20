@@ -1,6 +1,6 @@
 import { decoratePlayers } from './avatars.ts';
 import { randomBytes, randomInt } from 'node:crypto';
-import { Document, DocumentContent } from './database.ts';
+import { Document } from './database.ts';
 import { ApiError } from './errors.ts';
 import {
   uuidSchema,
@@ -13,9 +13,9 @@ import {
   renameInputSchema,
   createDocumentInputSchema,
   documentInputSchema,
-  copyDocumentInputSchema,
   editDocumentInputSchema,
 } from './validation.ts';
+import { documentMigrationFence } from '../migrations/1792454400001-MergeDocuments.ts';
 import { auditWorld } from './recovery.ts';
 import { mutateWorld, queryWorld } from './valkey.ts';
 import type { Actor, Stores } from './stores.ts';
@@ -45,7 +45,7 @@ export async function initializeWorld(stores: Stores) {
     'maintenance',
     'halted',
   ]);
-  if (maintenance) throw new ApiError(503, 'maintenance');
+  if (maintenance && maintenance !== documentMigrationFence) throw new ApiError(503, 'maintenance');
   if (halted) throw new ApiError(503, 'authority_halted', true);
   if (authorityId && authorityId !== identity.authority_id)
     throw new ApiError(503, 'authority_mismatch');
@@ -59,6 +59,10 @@ export async function initializeWorld(stores: Stores) {
       await stores.valkey.hSet('meta', 'halted', '1').catch(() => {});
       throw new ApiError(503, 'authority_halted', true);
     }
+  }
+  if (maintenance === documentMigrationFence) {
+    await stores.valkey.del('docrefs');
+    await stores.valkey.hDel('meta', 'maintenance');
   }
   await mutateWorld(stores, undefined, {
     type: 'init',
@@ -129,53 +133,40 @@ export function logout(stores: Stores, actor: Actor) {
   return mutateWorld(stores, actor, { type: 'logout' });
 }
 
-// SQL commits before Valkey publication, which rechecks the session, custody and expected reference.
-// shortcut: retain unreachable SQL versions; reclaim only with a coordinated storage policy.
+// shortcut: retain unpublished/deleted SQL rows; reclaim with a coordinated storage policy.
 export async function createDocument(stores: Stores, actor: Actor, value: unknown) {
   const { content } = createDocumentInputSchema.parse(value);
   await getPlayer(stores, actor);
-  const { document, version } = await stores.sql.transaction(async (manager) => {
-    const document = await manager.getRepository(Document).save({});
-    const version = await manager.getRepository(DocumentContent).save({ content });
-    return { document, version };
-  });
-  return mutateWorld(stores, actor, {
-    type: 'documentCreate',
-    newId: document.id,
-    newRef: version.content_ref,
-  });
+  const document = await stores.sql.getRepository(Document).save({ content });
+  return mutateWorld(stores, actor, { type: 'documentCreate', newId: document.id });
 }
 export async function readDocument(stores: Stores, actor: Actor, value: unknown) {
   const { id } = documentInputSchema.parse(value);
-  const current = await queryWorld(stores, actor, { type: 'documentRead', id });
-  const version = await stores.sql
-    .getRepository(DocumentContent)
-    .findOneBy({ content_ref: current.contentRef });
-  if (!version) throw new ApiError(503, 'missing_content');
-  await queryWorld(stores, actor, { type: 'documentRead', id, expectedRef: current.contentRef });
-  return { id, contentRef: current.contentRef, content: version.content };
-}
-export async function editDocument(stores: Stores, actor: Actor, value: unknown) {
-  const { id, expectedRef, content } = editDocumentInputSchema.parse(value);
-  await queryWorld(stores, actor, { type: 'documentRead', id, expectedRef });
-  const version = await stores.sql.getRepository(DocumentContent).save({ content });
-  return mutateWorld(stores, actor, {
-    type: 'documentEdit',
-    id,
-    expectedRef,
-    newRef: version.content_ref,
+  return stores.sql.transaction(async (manager) => {
+    const document = await manager.getRepository(Document).findOne({
+      where: { id },
+      lock: { mode: 'pessimistic_read' },
+    });
+    await queryWorld(stores, actor, { type: 'documentRead', id });
+    if (!document) throw new ApiError(503, 'missing_content');
+    return document;
   });
 }
-export async function copyDocument(stores: Stores, actor: Actor, value: unknown) {
-  const { id, expectedRef } = copyDocumentInputSchema.parse(value);
-  await queryWorld(stores, actor, { type: 'documentRead', id, expectedRef });
-  const document = await stores.sql.getRepository(Document).save({});
-  return mutateWorld(stores, actor, {
-    type: 'documentCopy',
-    id,
-    expectedRef,
-    newId: document.id,
-    newRef: expectedRef,
+export async function editDocument(stores: Stores, actor: Actor, value: unknown) {
+  const { id, content } = editDocumentInputSchema.parse(value);
+  return stores.sql.transaction(async (manager) => {
+    const repository = manager.getRepository(Document);
+    const document = await repository.findOne({
+      where: { id },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!document) {
+      await queryWorld(stores, actor, { type: 'documentRead', id });
+      throw new ApiError(503, 'missing_content');
+    }
+    await repository.update(id, { content });
+    // Validate after the SQL write, so a lost session/custody or maintenance rolls it back.
+    return queryWorld(stores, actor, { type: 'documentEdit', id });
   });
 }
 export function deleteDocument(stores: Stores, actor: Actor, value: unknown) {

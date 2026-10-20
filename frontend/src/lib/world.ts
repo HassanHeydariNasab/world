@@ -13,7 +13,7 @@ export type View = {
   tiles: Tile[];
   bounds: { minX: number; maxX: number; minY: number; maxY: number };
 };
-export type Paper = { id: string; contentRef: string; content: string };
+export type Paper = { id: string; content: string };
 export const distance = (a: Position, b: Position) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
 export const positionKey = (p: Position) => `${p.x},${p.y}`;
 export const serverUrl = (path: string) =>
@@ -64,15 +64,13 @@ const messages: Record<string, string> = {
   out_of_bounds: 'You have reached the edge of the world.',
   ground_full: 'There is no room for that item on your tile.',
   nothing_to_eat: 'You need carried food and missing health to eat.',
-  stale_document:
-    'This document changed. Your draft is safe; reload the paper before editing again.',
   not_carried: 'You are no longer carrying that document.',
   dead: 'Your player has died. Refresh your state to continue.',
   out_of_reach: 'Move next to a living player to attack.',
   maintenance: 'The world is under maintenance. Please try again shortly.',
   auth_busy: 'Sign-in is busy. Please try again shortly.',
   connection_failed: 'Cannot reach the world server.',
-  request_too_large: 'This request exceeds the 1 MiB limit.',
+  request_too_large: 'This request is too large. Documents allow at most 4 MiB of UTF-8 text.',
 };
 export function errorMessage(error: unknown) {
   if (!(error instanceof RequestError)) return 'Something went wrong.';

@@ -20,7 +20,11 @@ import { createAvatarStorage } from '../../src/avatars.ts';
 import { WebSocket } from 'ws';
 import { signup, login } from '../../src/auth.ts';
 import { createDatabase } from '../../src/database.ts';
-import type { DataSource } from 'typeorm';
+import { Initial1792368000000 } from '../../migrations/1792368000000-Initial.ts';
+import { EmailIdentity1792368000001 } from '../../migrations/1792368000001-EmailIdentity.ts';
+import { AuthorityIdentity1792368000002 } from '../../migrations/1792368000002-AuthorityIdentity.ts';
+import { PlayerAvatar1792454400000 } from '../../migrations/1792454400000-PlayerAvatar.ts';
+import type { DataSource, EntityManager } from 'typeorm';
 import { readConfig } from '../../src/config.ts';
 import { ApiError } from '../../src/errors.ts';
 import { createHealthServer } from '../../src/server.ts';
@@ -95,7 +99,6 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
   await admin.query(`CREATE SCHEMA ${schema}`);
   const testUrl = new URL(config.databaseUrl);
   testUrl.searchParams.set('options', `-c search_path=${schema} -c synchronous_commit=on`);
-  sql = await createDatabase(testUrl.toString()).initialize();
   await startStore();
   client = createClient({
     disableOfflineQueue: true,
@@ -103,8 +106,72 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
   });
   client.on('error', () => {});
   await client.connect();
+  // Build the previous schema as an upgrade fixture; normal startup runs the merge.
+  sql = await createDatabase(testUrl.toString())
+    .setOptions({
+      migrations: [
+        Initial1792368000000,
+        EmailIdentity1792368000001,
+        AuthorityIdentity1792368000002,
+        PlayerAvatar1792454400000,
+      ],
+    })
+    .initialize();
   let world: Stores = { sql, valkey: client };
   await actions.initializeWorld(world);
+  await t.test(
+    'startup merges legacy current text and shared copies without truncation',
+    async () => {
+      const [account] = await sql!.query(
+        "INSERT INTO players(email,password_hash) VALUES ('legacy@example.invalid','fixture') RETURNING id",
+      );
+      const session = await actions.createSession(world, account.id);
+      const [text] = await sql!.query(
+        'INSERT INTO document_content(content) VALUES ($1) RETURNING content_ref',
+        ['🌍'.repeat(1024 * 1024) + 'x'],
+      );
+      const ids = [randomUUID(), randomUUID()];
+      for (const id of ids) {
+        await sql!.query('INSERT INTO documents(id) VALUES ($1)', [id]);
+        await client!.hSet('docrefs', id, text.content_ref);
+        await client!.sAdd(`pd:${account.id}`, id);
+      }
+      await sql!.query('INSERT INTO document_content(content) VALUES ($1)', [
+        'unreachable history',
+      ]);
+      await sql!.destroy();
+      sql = createDatabase(testUrl.toString(), client);
+      await assert.rejects(sql.initialize(), /documents_content_size/);
+      assert.equal(await client!.hGet('meta', 'maintenance'), 'merge-documents');
+      await admin.query(
+        `UPDATE ${schema}.document_content SET content='preserved سند 🌍' WHERE content_ref=$1`,
+        [text.content_ref],
+      );
+      await client!.hDel('docrefs', ids[1]!);
+      sql = createDatabase(testUrl.toString(), client);
+      await assert.rejects(sql.initialize(), /Documents without SQL content/);
+      assert.equal(
+        (await admin.query(`SELECT count(*) FROM ${schema}.documents`)).rows[0].count,
+        '2',
+      );
+      await client!.hSet('docrefs', ids[1]!, text.content_ref);
+      sql = await createDatabase(testUrl.toString(), client).initialize();
+      world = { sql, valkey: client! };
+      await actions.initializeWorld(world);
+      assert.equal(await client!.exists('docrefs'), 0);
+      assert.equal(await client!.hGet('meta', 'maintenance'), null);
+      assert.equal(
+        (await sql.query("SELECT to_regclass('document_content') AS name"))[0].name,
+        null,
+      );
+      for (const id of ids) {
+        assert.deepEqual(
+          await actions.readDocument(world, { id: account.id, token: session.token }, { id }),
+          { id, content: 'preserved سند 🌍' },
+        );
+      }
+    },
+  );
   let store = client;
   let arena = 200;
   async function fixture(name = 'fixture'): Promise<Actor> {
@@ -282,7 +349,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
     },
   );
   await t.test(
-    'documents: arbitrary text, carrier controls, independent copies, stale edits, physical exchange',
+    'documents: UTF-8 text, carrier controls, in-place edits and physical exchange',
     async () => {
       const a = await fixture(),
         b = await fixture();
@@ -291,30 +358,18 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       await place(a, x, 0);
       await place(b, x + 1, 0, 90, 50);
       const original = await actions.createDocument(world, a, { content: '' });
-      const copy = await actions.copyDocument(world, a, {
-        id: original.id,
-        expectedRef: original.contentRef,
-      });
-      const edit = await actions.editDocument(world, a, {
-        id: original.id,
-        expectedRef: original.contentRef,
-        content: 'سند 🌍',
-      });
-      assert.notEqual(edit.contentRef, original.contentRef);
-      assert.equal((await actions.readDocument(world, a, { id: copy.id })).content, '');
-      await rejects(
-        actions.editDocument(world, a, {
-          id: original.id,
-          expectedRef: original.contentRef,
-          content: 'stale',
-        }),
-        'stale_document',
+      const other = await actions.createDocument(world, a, { content: 'other' });
+      await actions.editDocument(world, a, { id: original.id, content: 'سند 🌍' });
+      assert.equal(
+        (await sql!.query('SELECT count(*) FROM documents WHERE id=$1', [original.id]))[0].count,
+        '1',
       );
+      assert.equal((await actions.readDocument(world, a, { id: other.id })).content, 'other');
       await rejects(actions.readDocument(world, b, { id: original.id }), 'not_carried');
       await actions.dropDocument(world, a, { id: original.id });
       assert.equal(await store.hGet(`g:${x},0`, 'playerId'), a.id);
       await rejects(actions.dropFood(world, a, { amount: 1 }), 'ground_full');
-      await rejects(actions.dropDocument(world, a, { id: copy.id }), 'ground_full');
+      await rejects(actions.dropDocument(world, a, { id: other.id }), 'ground_full');
       await actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 0, dy: 1 });
       assert.equal(await store.hGet(`g:${x},0`, 'contentId'), original.id);
       const pickup = await actions.movePlayer(world, b, {
@@ -327,7 +382,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       assert.equal((await actions.readDocument(world, b, { id: original.id })).content, 'سند 🌍');
       await actions.deleteDocument(world, b, { id: original.id });
       await rejects(actions.readDocument(world, b, { id: original.id }), 'not_carried');
-      assert.equal((await actions.readDocument(world, a, { id: copy.id })).content, '');
+      assert.equal((await actions.readDocument(world, a, { id: other.id })).content, 'other');
     },
   );
   await t.test(
@@ -498,7 +553,10 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       for (const doc of docs) {
         const locations = added.filter(([, value]) => (value as any).contentId === doc.id);
         assert.equal(locations.length, 1);
-        assert.equal(await store.hGet('docrefs', doc.id), doc.contentRef);
+        assert.equal(
+          (await sql!.query('SELECT id FROM documents WHERE id=$1', [doc.id])).length,
+          1,
+        );
       }
       const after = await snapshot();
       await rejects(actions.attackPlayer(world, a, { targetId: b.id }), 'out_of_reach');
@@ -726,7 +784,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
     },
   );
   await t.test(
-    'simultaneous text edits have one winner; SQL failure and lost custody never publish partial content',
+    'edits serialize in one row; SQL failure, maintenance and lost custody roll back content',
     async () => {
       const a = await fixture();
       const x = arena;
@@ -735,61 +793,82 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       const document = await actions.createDocument(world, a, { content: 'old' });
       const edits = await Promise.allSettled(
         ['one', 'two'].map((content) =>
-          actions.editDocument(world, a, {
-            id: document.id,
-            expectedRef: document.contentRef,
-            content,
-          }),
+          actions.editDocument(world, a, { id: document.id, content }),
         ),
       );
-      assert.equal(edits.filter((e) => e.status === 'fulfilled').length, 1);
+      assert.equal(edits.filter((e) => e.status === 'fulfilled').length, 2);
       const current = await actions.readDocument(world, a, { id: document.id });
+      assert(['one', 'two'].includes(current.content));
+      const state = await snapshot();
       const unavailable = new Proxy(sql!, {
         get(target, key) {
-          if (key === 'getRepository')
-            return () => ({
-              save: async () => {
-                throw new Error('injected SQL failure');
-              },
-            });
+          if (key === 'transaction')
+            return async () => {
+              throw new Error('injected SQL failure');
+            };
           return Reflect.get(target, key, target);
         },
       });
-      const state = await snapshot();
       await assert.rejects(
         actions.editDocument({ sql: unavailable, valkey: store }, a, {
           id: document.id,
-          expectedRef: current.contentRef,
           content: 'lost',
         }),
         /injected SQL failure/,
       );
       assert.deepEqual(await snapshot(), state);
+      await store.hSet('meta', 'maintenance', 'test');
+      await rejects(
+        actions.editDocument(world, a, { id: document.id, content: 'not backed up' }),
+        'maintenance',
+      );
+      await store.hDel('meta', 'maintenance');
+      assert.equal(
+        (await actions.readDocument(world, a, { id: document.id })).content,
+        current.content,
+      );
       const interrupted = new Proxy(sql!, {
         get(target, key) {
-          if (key === 'getRepository')
-            return (entity: Parameters<DataSource['getRepository']>[0]) => {
-              const repository = target.getRepository(entity);
-              return {
-                save: async (value: { content: string }) => {
-                  const result = await repository.save(value);
-                  await actions.dropDocument(world, a, { id: document.id });
-                  return result;
-                },
-              };
-            };
+          if (key === 'transaction')
+            return (work: (manager: EntityManager) => Promise<unknown>) =>
+              target.transaction(async (manager) =>
+                work(
+                  new Proxy(manager, {
+                    get(target, key) {
+                      if (key === 'getRepository')
+                        return (entity: Parameters<DataSource['getRepository']>[0]) => {
+                          const repository = target.getRepository(entity);
+                          return new Proxy(repository, {
+                            get(target, key) {
+                              if (key === 'update')
+                                return async (id: string, value: { content: string }) => {
+                                  const result = await target.update(id, value);
+                                  await actions.dropDocument(world, a, { id });
+                                  return result;
+                                };
+                              return Reflect.get(target, key, target);
+                            },
+                          });
+                        };
+                      return Reflect.get(target, key, target);
+                    },
+                  }),
+                ),
+              );
           return Reflect.get(target, key, target);
         },
       });
       await rejects(
         actions.editDocument({ sql: interrupted, valkey: store }, a, {
           id: document.id,
-          expectedRef: current.contentRef,
           content: 'not published',
         }),
         'not_carried',
       );
-      assert.equal(await store.hGet('docrefs', document.id), current.contentRef);
+      assert.equal(
+        (await sql!.query('SELECT content FROM documents WHERE id=$1', [document.id]))[0].content,
+        current.content,
+      );
       assert.equal(await store.hGet(`g:${x},0`, 'contentId'), document.id);
     },
   );
@@ -882,9 +961,44 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
         415,
       );
       assert.equal(
-        (await post('/documents/create', { content: 'x'.repeat(1024 * 1024) }, headers)).status,
-        413,
+        (await post('/documents/create', { content: 'x'.repeat(4 * 1024 * 1024 + 1) }, headers))
+          .status,
+        400,
       );
+      assert.equal((await post('/eat', { content: 'x'.repeat(1024 * 1024) }, headers)).status, 413);
+      const content = '🌍'.repeat(1024 * 1024);
+      const created = await post('/documents/create', { content }, headers);
+      assert.equal(created.status, 200);
+      const paper = (await created.json()) as { id: string };
+      assert.equal(
+        (
+          (await (await post('/documents/read', { id: paper.id }, headers)).json()) as {
+            content: string;
+          }
+        ).content,
+        content,
+      );
+      assert.equal(
+        (
+          await post(
+            '/documents/edit',
+            { id: paper.id, content: '\x01'.repeat(4 * 1024 * 1024) },
+            headers,
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await post(
+            '/documents/edit',
+            { id: paper.id, content: '🌍'.repeat(1024 * 1024) + 'x' },
+            headers,
+          )
+        ).status,
+        400,
+      );
+      assert.equal((await post('/documents/copy', { id: paper.id }, headers)).status, 404);
       const invalid = await post('/eat', { amount: 1, health: 100 }, headers);
       assert.equal(invalid.status, 400);
       assert.deepEqual(await invalid.json(), { error: 'invalid_input' });
@@ -1236,7 +1350,6 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           (
             await first.command('documents/edit', {
               id: created.id,
-              expectedRef: created.contentRef,
               content: 'Updated',
             })
           ).error,
@@ -1246,11 +1359,28 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           (
             await first.command('documents/edit', {
               id: created.id,
-              expectedRef: created.contentRef,
-              content: 'Stale',
+              content: 'Saved again',
             })
           ).error,
-          'stale_document',
+          undefined,
+        );
+        const maxContent = '🌍'.repeat(1024 * 1024);
+        assert.equal(
+          (await first.command('documents/edit', { id: created.id, content: maxContent })).error,
+          undefined,
+        );
+        assert.equal(
+          (await first.command('documents/read', { id: created.id })).result.content,
+          maxContent,
+        );
+        assert.equal(
+          (await first.command('documents/edit', { id: created.id, content: maxContent + 'x' }))
+            .error,
+          'invalid_input',
+        );
+        assert.equal(
+          (await first.command('documents/read', { id: created.id })).result.content,
+          maxContent,
         );
         await actions.renamePlayer(world, b, { name: 'Changed outside socket' });
         await first.waitFor(
@@ -1460,19 +1590,15 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           minY: '0',
           maxY: '4',
         });
-        const version = (
-          await sql!.query(
-            "INSERT INTO document_content(content) VALUES ('farm obstacle') RETURNING content_ref",
-          )
-        )[0];
         for (let x = 0; x < 5; x++) {
           if (x === 2) continue;
           for (let y = 0; y < 5; y++) {
             const paper = (
-              await sql!.query('INSERT INTO documents DEFAULT VALUES RETURNING id')
+              await sql!.query(
+                "INSERT INTO documents(content) VALUES ('farm obstacle') RETURNING id",
+              )
             )[0];
             await isolated.hSet(`g:${x},${y}`, 'contentId', paper.id);
-            await isolated.hSet('docrefs', paper.id, version.content_ref);
           }
         }
         const narrow = await actions.plantFarms(model);
@@ -1481,10 +1607,11 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
         assert(narrow.farms.every((farm: any) => farm.minX === 2 && farm.maxX === 2));
         await auditWorld(sql!, isolated);
         for (let y = 0; y < 5; y++) {
-          const paper = (await sql!.query('INSERT INTO documents DEFAULT VALUES RETURNING id'))[0];
+          const paper = (
+            await sql!.query("INSERT INTO documents(content) VALUES ('farm obstacle') RETURNING id")
+          )[0];
           await isolated.hDel(`g:2,${y}`, 'food');
           await isolated.hSet(`g:2,${y}`, 'contentId', paper.id);
-          await isolated.hSet('docrefs', paper.id, version.content_ref);
         }
         await isolated.hSet('meta', 'totalFood', '0');
         await auditWorld(sql!, isolated);
@@ -1550,11 +1677,6 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       const sqlIds = new Set(
         (await sql!.query('SELECT id FROM documents')).map((r: { id: string }) => r.id),
       );
-      const sqlRefs = new Set(
-        (await sql!.query('SELECT content_ref FROM document_content')).map(
-          (r: { content_ref: string }) => r.content_ref,
-        ),
-      );
       for (const key of await store.keys('p:*')) {
         const p = await store.hGetAll(key),
           id = key.slice(2);
@@ -1593,13 +1715,8 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           locations.set(g.contentId, key);
         }
       }
-      const refs = await store.hGetAll('docrefs');
-      for (const [id, ref] of Object.entries(refs)) {
-        assert(sqlIds.has(id));
-        assert(sqlRefs.has(ref));
-        assert(locations.has(id));
-      }
-      assert.equal(locations.size, Object.keys(refs).length);
+      for (const id of locations.keys()) assert(sqlIds.has(id));
+      assert.equal(await store.exists('docrefs'), 0);
       const meta = await store.hGetAll('meta');
       assert.equal(Number(meta.totalFood), totalFood);
       assert.equal(Number(meta.players), count);

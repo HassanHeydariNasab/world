@@ -30,7 +30,6 @@ const statuses: Record<string, number> = {
   dead: 409,
   occupied: 409,
   stale_position: 409,
-  stale_document: 409,
   ground_full: 409,
   nothing_to_eat: 409,
   out_of_reach: 409,

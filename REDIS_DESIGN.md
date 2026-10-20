@@ -19,7 +19,7 @@ If A and B target the same empty tile, the first successful atomic operation cla
 
 ## Selected storage split
 
-There is one world. PostgreSQL stores Player/account UUIDs, private email and password hashes, document UUIDs, and document text. Valkey stores the frequently changing Player body/session state, ground food, document custody, current text references, and ordinary world settings. Email/password hashes and document text are not cached in Valkey. These are physical storage choices for Player and Item, not additional gameplay entities.
+There is one world. PostgreSQL stores Player/account UUIDs, private email and password hashes, document UUIDs, and document text. Valkey stores the frequently changing Player body/session state, ground food, document custody and ordinary world settings. Email/password hashes and document text are not cached in Valkey. These are physical storage choices for Player and Item, not additional gameplay entities.
 
 The implemented initial layout below supersedes the earlier `{world}`-tagged layout. Historical scripts/results retain their original keys so their measurements remain reproducible; their memory totals do not measure the new per-coordinate hash layout.
 
@@ -32,7 +32,6 @@ Implemented in src/world.lua and src/world.ts. This heading retains its original
 | `p:<player-id>`  | HASH        | `name`, `token`, `x`, `y`, `health`, `food`                         | Live Player state; UUID is already in the key and PostgreSQL, so do not duplicate it as a hash field.                                                                                      |
 | `g:<x>,<y>`      | HASH        | Optional `playerId`, optional positive `food`, optional `contentId` | Sparse coordinate lookup for Player occupancy and one ground Item. `playerId` is the Player standing there, not the Item's owner. `contentId` is the stable document UUID from PostgreSQL. |
 | `pd:<player-id>` | SET         | Carried PostgreSQL document UUIDs                                   | Selected physical encoding of the conceptual Player documents array: membership/add/remove without rewriting the full array.                                                               |
-| `docrefs`        | HASH        | Document UUID → immutable SQL text reference                        | Current content pointer, distinct from the stable document UUID; used by the implemented SQL-first publication contract.                                                                   |
 | `meta`           | HASH        | Seed, current bounds, settings, retained Player count, total food   | Ordinary persisted configuration/counters for §10; update affected counters with their action.                                                                                             |
 
 Hash fields cannot contain a native nested array or SET. A `documents` hash field would have to be an encoded string such as JSON; that is possible, but not recommended for unlimited inventories. Keep `pd:<player-id>` as the one authoritative carried-document membership representation, rather than storing both a SET and a duplicate array. Inventory responses may still expose an array. This is an internal index of Item.playerId, not an added canonical Player field or a carrying limit.
@@ -46,8 +45,6 @@ p:alice   HASH  name="Alice" token=example-token x=12 y=-3 health=95 food=8
 pd:alice  SET   paper-1
 g:12,-3   HASH  playerId=alice food=30
 g:13,-3   HASH  contentId=paper-2
-docrefs   HASH  paper-1 -> text-v1
-               paper-2 -> text-v2
 ```
 
 Alice stands over 30 food without collecting while stationary. Paper 1 is carried; paper 2 is on the adjacent tile. Each document ID has exactly one physical location: one pd SET or one ground contentId. Only trusted, validated actions mutate these representations. Item.playerId is derived from membership in pd, whereas g.playerId indexes Player.position; those meanings must not be confused. No separate global occupancy/custody hash is required for these action lookups.
@@ -76,7 +73,7 @@ A single [HSET](https://valkey.io/commands/hset/) changes the supplied fields to
 
 ### PostgreSQL identity, text, and publication
 
-Physical tables from migrations/1792368000000-Initial.ts, now applied. The EmailIdentity migration adds a case-insensitive email uniqueness index:
+Current document schema after the automatic TypeORM merge. The EmailIdentity migration adds a case-insensitive email uniqueness index:
 
 ```sql
 CREATE TABLE players (
@@ -86,27 +83,24 @@ CREATE TABLE players (
 );
 
 CREATE TABLE documents (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid()
-);
-
-CREATE TABLE document_content (
-    content_ref uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    content text NOT NULL
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    content text NOT NULL CHECK (octet_length(content) <= 4194304)
 );
 ```
 
 Use committed INSERT ... RETURNING id results as the Player/document IDs in Valkey. PostgreSQL's [gen_random_uuid](https://www.postgresql.org/docs/current/functions-uuid.html) generates UUIDs. Password_hash holds the password library's salted, encoded password-hash output, never the password itself; email normalization/uniqueness and account validation must use one defined application policy. src/auth.ts implements trimmed/lowercase email, salted bcrypt cost 12 and current-session replacement through plain signup/login functions and TypeORM EntitySchemas; real HTTP integration verifies them. Signup/login and spawn are not a distributed atomic transaction; reuse the committed Player ID after interrupted provisioning rather than creating another account.
 
-The documents table reserves stable Item identifiers allocated in PostgreSQL; it does not store carrier/location. document_content holds immutable text snapshots, and docrefs selects the current snapshot in Valkey. Independent copies have distinct document rows/IDs and may share immutable text until edited. This separates identity from content version, not gameplay entities. Empty text is valid; SQL NULL is not document text. Do not infer custody from the mere existence of a PostgreSQL row.
+The documents table stores each stable Item ID and its current mutable text in one row. Text accepts empty strings through 4 MiB of UTF-8; SQL NULL is invalid. There is no document version, text-reference index, or duplicate/copy action. Do not infer custody from the mere existence of a PostgreSQL row.
 
-- **Create:** commit a fresh SQL document ID and text row first. A Valkey function revalidates the living actor/current token and atomically inserts docrefs plus pd membership only if that document ID is not already published. Failed publication leaves unreachable SQL rows, not a visible incomplete Item.
-- **Edit:** commit a fresh text row, then compare-and-swap docrefs only if the actor is alive/currently authenticated, SISMEMBER confirms they still carry the document, and the expected old reference matches. Reject concurrent/stale edits; never update a text row in place.
-- **Copy:** allocate/commit a distinct PostgreSQL document ID first. Revalidate source custody and expected content reference, then atomically publish the fresh document's pd membership and docrefs entry. Later edits affect only that document's pointer.
-- **Read:** authorize current pd membership/session, fetch the SQL text selected by docrefs, and recheck state before returning if it could have changed during the fetch. SQL failure returns an error, never substituted empty content. Ground placement grants no separate read permission.
-- **Move/pickup/drop/death:** mutate only Valkey Player, g fields, and pd membership atomically; no SQL write is needed. A move clears the source g.playerId while retaining ground food/documents, claims the destination g.playerId, handles any destination Item, and updates p.x/y/health/food. Picking up a document removes contentId and adds pd membership; docrefs is unchanged.
-- **Delete:** validate the carrier, then atomically remove pd membership and docrefs. Do not immediately delete SQL identity/content rows: copies, in-flight publications/reads, and recoverable backups may still require them.
+- **Create:** commit the ID/content row, then validate the living actor/current token and publish inventory membership in Valkey. Failed publication leaves an unreachable SQL row.
+- **Edit:** lock the SQL row, update its content within a transaction, and validate the current session, life, carrier and maintenance state before commit. Validation failure rolls back the update. Concurrent edits serialize; the last committed edit wins.
+- **Read:** take a shared SQL row lock, load its text and validate current carrier/session before returning. SQL failure returns an error, never substituted empty content. Ground placement grants no separate read permission.
+- **Move/pickup/drop/death:** mutate only Valkey Player, g fields, and pd membership atomically; no SQL write is needed. A move clears the source g.playerId while retaining ground food/documents, claims the destination g.playerId, handles any destination Item, and updates p.x/y/health/food.
+- **Delete:** validate the carrier, then atomically remove pd membership. Retain the SQL row; automatic cleanup remains deferred.
 
-Only the trusted application may publish content references, after SQL commit; clients cannot supply arbitrary references. The selected implementation checks local WAITAOF with AOF always, uses synchronous SQL commits, returns uncertain outcomes without replay, and provides fenced paired backup/empty-target restore. It deliberately retains unreachable SQL rows; no garbage collector is implemented, and storage growth still needs measurement. Restore both stores with all SQL identities/text required by the restored Valkey references before serving actions. A Valkey script is not a distributed transaction or rollback of SQL work.
+The automatic TypeORM migration merges the previous `document_content` snapshots using the paired Valkey `docrefs` mapping, preserves each active ID/current text (including previously copied documents), removes historical/unlinked legacy content, and drops the old table. A durable maintenance fence blocks writes until the merged schema and custody pass audit. Missing references or oversized legacy content roll back the SQL migration without truncation. See README.md for upgrade/backup requirements.
+
+The implementation checks local WAITAOF with AOF always and uses synchronous SQL commits. Uncertain outcomes must not be replayed. Paired backups fence Valkey and acquire a shared SQL document-table lock, draining pending text writes before dumping both stores. Restore requires empty targets. SQL rows from failed creations/deletions remain retained, and storage growth still needs measurement. A Valkey script is not a distributed SQL transaction.
 
 ### Conflicting moves and deployment boundary
 
