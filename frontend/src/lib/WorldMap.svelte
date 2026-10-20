@@ -74,6 +74,12 @@
     border-left: 1px solid #c6cfbf;
     background: #e4eadb;
   }
+  @media (min-width: 681px) {
+    .map {
+      /* Reserve the header, page padding, and selected-tile details. */
+      max-width: calc(100dvh - 182px);
+    }
+  }
   .tile {
     position: relative;
     display: grid;
