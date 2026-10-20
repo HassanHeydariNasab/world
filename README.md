@@ -14,11 +14,10 @@ chmod 600 .env
 # Set unique S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY in .env first.
 npm ci
 npm run services:up
-npm run avatars:setup
-npm run dev
+docker compose exec backend node scripts/setup-avatars.ts
 ```
 
-The API listens at `http://127.0.0.1:3000`. PostgreSQL uses loopback port 25432 and Valkey uses 26379 to avoid the usual local service ports. `.env` is ignored; its example credentials are for local development only. If changing the PostgreSQL password, update both POSTGRES_PASSWORD and DATABASE_URL before first initialization. Existing database volumes retain their original credentials.
+Compose builds and starts the frontend at `http://127.0.0.1:5173` and the API at `http://127.0.0.1:3000`, waiting for storage and API readiness before starting dependent services. PostgreSQL uses loopback port 25432 and Valkey uses 26379 to avoid the usual local service ports. `.env` is ignored; its example credentials are for local development only. If changing the PostgreSQL password, use a URL-safe value and update both POSTGRES_PASSWORD and DATABASE_URL before first initialization. Existing database volumes retain their original credentials.
 
 RustFS provides private S3 storage on loopback port 29000, with its console on 29001 and files in the `rustfs_data` Docker volume. Generate separate random S3 access/secret values (for example with `openssl rand -hex 32`) and put them in `.env`; Compose and the API use the same values. `npm run avatars:setup` creates the private bucket idempotently. The API reads `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`; omitting the endpoint disables uploads for headless installations.
 
@@ -31,7 +30,9 @@ npm run test:integration
 
 `/healthz` checks the HTTP process; `/readyz` checks database connections, schema and maintenance/quarantine state. Startup audits saved world/index/SQL-reference invariants and requires AOF with appendfsync always and noeviction. Invalid saved state prevents startup. `npm start` runs without the development watcher. SIGINT/SIGTERM closes the HTTP listener and database clients.
 
-`services:down` stops this project's containers while preserving volumes. `services:up` restores them. Restart the app after a lost Valkey connection; writes are not buffered/replayed while disconnected.
+`services:down` stops this project's containers while preserving volumes. `services:up` restores them. Use `docker compose up -d --build --wait` after changing application code, and `docker compose logs backend frontend` to inspect the app logs. Restart the app after a lost Valkey connection; writes are not buffered/replayed while disconnected.
+
+If Docker's build network cannot reach npm while the host can, use `BUILD_NETWORK=host docker compose up -d --build --wait`. This only changes build networking.
 
 TypeORM applies pending migrations automatically when the database initializes (`migrationsRun: true`). Schema synchronization stays disabled. Existing schemas must have matching TypeORM migration history.
 
@@ -41,16 +42,22 @@ Integration tests require local `valkey-server` 9.1.2, `pg_dump`/`pg_restore` ma
 
 ## SvelteKit frontend
 
-The client lives in `frontend/` and uses Svelte 5, SvelteKit 3, Lucide icons, and native browser WebSockets. After the root `npm ci`, start the API and frontend in separate terminals:
+The client lives in `frontend/` and uses Svelte 5, SvelteKit 3 with the Node adapter, Lucide icons, and native browser WebSockets. `npm run services:up` starts both application containers alongside the storage services.
+
+For development with hot reload, stop the application containers and start the API and Vite on the host in separate terminals:
 
 ```sh
+docker compose stop frontend backend
 npm run dev
+# In another terminal:
 npm run dev:web
 ```
 
 Open [the frontend](http://127.0.0.1:5173). Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents and renaming use the existing authoritative world functions. Death drops carried food and documents, then automatically respawns the same Player at 100 health with empty inventory, even with the client closed. No respawn button or command is needed.
 
 The browser connects directly to the world server for authentication, WebSockets and avatar media. SvelteKit serves the interface and has no API routes or WebSocket proxy. `VITE_WORLD_SERVER_URL` defaults to `http://127.0.0.1:3000`; set it in `frontend/.env` before building to change the public server address. Set `FRONTEND_ORIGIN` on the world server to the frontend's exact origin (default `http://127.0.0.1:5173`); the server allows credentialed CORS and WebSocket upgrades only from that browser origin. Headless clients continue to use their existing authorization headers.
+
+For Compose, set `VITE_WORLD_SERVER_URL` in the root `.env` to the API address reachable by the browser, then run `docker compose up -d --build --wait`. This build argument is public and must contain no secrets. Both images exclude local environment files and run as the non-root `node` user. The backend connects to PostgreSQL, Valkey and RustFS by their Compose service names; browser requests use the published API address.
 
 The Avatar button uploads JPEG, PNG or WebP images up to 2 MiB. The API validates and re-encodes them as 256×256 WebP, strips metadata, stores them privately in RustFS and publishes the new avatar to nearby players over WebSocket. S3 credentials stay on the world server; public immutable image URLs are served directly from its `/avatars/` route. PostgreSQL stores the account's avatar reference, outside the canonical physical Player model. Replaced or unpublished image objects are retained for now.
 
