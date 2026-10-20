@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { fileURLToPath } from 'node:url';
 import { DataSource, EntitySchema } from 'typeorm';
 
 export const Account = new EntitySchema<{ id: string; email: string; password_hash: string }>({
@@ -29,6 +30,8 @@ export function createDatabase(url: string) {
     type: 'postgres',
     url,
     entities: [Account, Document, DocumentContent],
+    migrations: [fileURLToPath(new URL('../migrations/*.ts', import.meta.url))],
+    migrationsRun: true,
     synchronize: false,
     extra: {
       max: 5,

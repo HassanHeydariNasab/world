@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import pg from 'pg';
 import { createClient } from 'redis';
 import { signup, login } from '../../src/auth.ts';
@@ -20,7 +19,6 @@ import { auditWorld, backup, restore } from '../../src/recovery.ts';
 import * as actions from '../../src/world.ts';
 import { worldScript } from '../../src/valkey.ts';
 import type { Actor, Valkey, Stores } from '../../src/stores.ts';
-const exec = promisify(execFile);
 test('isolated headless world acceptance and failure checks', { timeout: 120000 }, async (t) => {
   const config = readConfig();
   const schema = `world_test_${randomUUID().replaceAll('-', '')}`;
@@ -88,9 +86,6 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
   await admin.query(`CREATE SCHEMA ${schema}`);
   const testUrl = new URL(config.databaseUrl);
   testUrl.searchParams.set('options', `-c search_path=${schema} -c synchronous_commit=on`);
-  await exec(process.execPath, ['scripts/migrate.ts'], {
-    env: { ...process.env, DATABASE_URL: testUrl.toString() },
-  });
   sql = await createDatabase(testUrl.toString()).initialize();
   await startStore();
   client = createClient({
@@ -947,7 +942,9 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       await admin.query(`CREATE DATABASE ${targetDb}`);
       const targetUrl = new URL(testUrl);
       targetUrl.pathname = `/${targetDb}`;
-      const targetSql = await createDatabase(targetUrl.toString()).initialize();
+      const targetSql = await createDatabase(targetUrl.toString())
+        .setOptions({ migrationsRun: false })
+        .initialize();
       const targetStore = createClient({
         database: 1,
         socket: { path: socket, reconnectStrategy: false },
@@ -1010,7 +1007,9 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       await admin.query(`CREATE DATABASE ${failedDb}`);
       const failedUrl = new URL(testUrl);
       failedUrl.pathname = `/${failedDb}`;
-      const failedSql = await createDatabase(failedUrl.toString()).initialize();
+      const failedSql = await createDatabase(failedUrl.toString())
+        .setOptions({ migrationsRun: false })
+        .initialize();
       const failedStore = createClient({
         database: 2,
         socket: { path: socket, reconnectStrategy: false },

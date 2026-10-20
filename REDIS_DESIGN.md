@@ -76,7 +76,7 @@ A single [HSET](https://valkey.io/commands/hset/) changes the supplied fields to
 
 ### PostgreSQL identity, text, and publication
 
-Physical tables from migrations/001_initial.sql, now applied. Migration 002 adds a case-insensitive email uniqueness index:
+Physical tables from migrations/1792368000000-Initial.ts, now applied. The EmailIdentity migration adds a case-insensitive email uniqueness index:
 
 ```sql
 CREATE TABLE players (

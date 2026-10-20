@@ -10,6 +10,8 @@ if (!['backup', 'restore'].includes(mode ?? '') || !directory)
   throw new Error('Use recovery <backup|restore> <directory>');
 const config = readConfig();
 const sql = createDatabase(config.databaseUrl);
+// Restore must connect to an empty target before importing the saved schema.
+if (mode === 'restore') sql.setOptions({ migrationsRun: false });
 const client = createClient({
   url: config.valkeyUrl,
   disableOfflineQueue: true,

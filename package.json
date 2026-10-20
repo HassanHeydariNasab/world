@@ -12,7 +12,6 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "test:integration": "node --env-file=.env --test test/integration/*.test.ts",
-    "db:migrate": "node --env-file-if-exists=.env scripts/migrate.ts",
     "client": "node --env-file=.env scripts/client.ts",
     "backup": "node --env-file=.env scripts/recovery.ts backup",
     "restore": "node --env-file=.env scripts/recovery.ts restore",

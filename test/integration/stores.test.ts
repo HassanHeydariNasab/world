@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { test } from 'node:test';
-import { promisify } from 'node:util';
 import { createDatabase, Account, Document, DocumentContent } from '../../src/database.ts';
 import { createClient } from 'redis';
 import { readConfig } from '../../src/config.ts';
@@ -56,14 +54,5 @@ test('PostgreSQL identities/UTF-8 text and Valkey partial hash writes round-trip
     if (database.isInitialized) await database.destroy();
     if (valkey.isReady) await valkey.del(key);
     if (valkey.isOpen) valkey.destroy();
-  }
-});
-
-test('running migrations again preserves the applied schema without duplicate DDL', async () => {
-  const run = promisify(execFile);
-  for (let pass = 0; pass < 2; pass++) {
-    const { stdout } = await run(process.execPath, ['scripts/migrate.ts']);
-    assert.match(stdout, /Database schema is current/);
-    assert.doesNotMatch(stdout, /Applied 001_initial/);
   }
 });

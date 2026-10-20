@@ -13,7 +13,6 @@ cp .env.example .env
 chmod 600 .env
 npm ci
 npm run services:up
-npm run db:migrate
 npm run dev
 ```
 
@@ -29,6 +28,10 @@ npm run test:integration
 `/healthz` checks the HTTP process; `/readyz` checks database connections, schema and maintenance/quarantine state. Startup audits saved world/index/SQL-reference invariants and requires AOF with appendfsync always and noeviction. Invalid saved state prevents startup. `npm start` runs without the development watcher. SIGINT/SIGTERM closes the HTTP listener and database clients.
 
 `services:down` stops this project's containers while preserving volumes. `services:up` restores them. Restart the app after a lost Valkey connection; writes are not buffered/replayed while disconnected.
+
+TypeORM applies pending migrations automatically when the database initializes (`migrationsRun: true`). Schema synchronization stays disabled. Existing schemas must have matching TypeORM migration history.
+
+Create a migration with `npx typeorm migration:create migrations/DescribeChange`, use `import type { MigrationInterface, QueryRunner } from 'typeorm'` for Node's native TypeScript support, and implement its `up` and `down` methods. Timestamped migration classes are discovered automatically. Run `npm run format`, review the SQL, then restart the app to apply it. Never edit an applied migration; TypeORM tracks names/timestamps rather than file checksums.
 
 Integration tests require local `valkey-server` 9.1.2, `pg_dump`/`pg_restore` matching PostgreSQL 18, and development PostgreSQL credentials allowed to create temporary schemas/databases. Tests start a private Unix-socket Valkey, use generated SQL schemas/databases, and remove only their fixtures. Do not point tests at production. The suite covers independent-connection contention, exact food examples, session replacement, document conflicts, crowded placement, mutual death, OOM, compensation after injected write failure, SIGKILL/AOF recovery, and coordinated backup/restore. MMO load and a human playtest remain open.
 
@@ -114,7 +117,7 @@ Restore to a **separately provisioned empty PostgreSQL database and empty Valkey
 npm run restore -- backups/first-snapshot
 ```
 
-The restore command refuses any existing tables/Valkey data. It checks both files, restores SQL transactionally, imports Valkey behind a maintenance fence, verifies every physical/document reference and counter, waits for local fsync, then activates the target. Failure leaves the unfinished target fenced; use fresh empty targets for another attempt. Run migrations and start the app against the restored targets. Keep the source stopped when switching to the recovered world. Only restore your own trusted backups.
+The restore command disables automatic migrations so the target stays empty before import, and refuses any existing tables/Valkey data. It checks both files, restores SQL transactionally, imports Valkey behind a maintenance fence, verifies every physical/document reference and counter, waits for local fsync, then activates the target. Failure leaves the unfinished target fenced; use fresh empty targets for another attempt. Start the app against the restored targets to apply any pending migrations. Keep the source stopped when switching to the recovered world. Only restore your own trusted backups.
 
 SIGKILL/AOF recovery and a complete PostgreSQL-plus-Valkey restore are tested. Disk-full/I/O fault injection, sustained load, very large death inventories, replicas and failover remain unverified. Large inventories and dense placement can block the single primary while an atomic action completes; no carrying quota is imposed to hide that limit.
 
@@ -123,12 +126,12 @@ SIGKILL/AOF recovery and a complete PostgreSQL-plus-Valkey restore are tested. D
 - `src/validation.ts`: strict Zod schemas for canonical Player/Item state, gameplay inputs, credentials and authorization headers. `src/model.ts` infers the canonical types from those schemas.
 - `src/world.ts`: named gameplay functions, document publication, supply and startup audit.
 - `src/world.lua`, `src/valkey.ts`: atomic store updates, read-only queries, local fsync acknowledgements and error translation.
-- `src/database.ts`: TypeORM EntitySchemas and PostgreSQL DataSource; migrations remain explicit, with `synchronize: false`.
+- `src/database.ts`: TypeORM EntitySchemas and PostgreSQL DataSource with migration discovery, `migrationsRun: true` and `synchronize: false`.
 - `src/stores.ts`: plain connection and actor types passed to functions.
 - `src/auth.ts`, `src/passwords.ts`: plain signup/login functions and salted bcrypt.
 - `src/server.ts`, `src/main.ts`: Express routes, resource backpressure, readiness and lifecycle.
 - `src/recovery.ts`, `scripts/recovery.ts`: coordinated backups and empty-target restore.
-- `migrations/`: PostgreSQL account/document schema. The runner applies pending files in one transaction, records checksums and serializes concurrent migration writers. Add numbered migrations; never edit an applied migration. Immutable document text is currently an application contract, not a SQL update permission/trigger.
+- `migrations/`: timestamped TypeORM migrations with `up`/`down` methods for the PostgreSQL account/document schema, applied automatically on database initialization. Immutable document text is currently an application contract, not a SQL update permission/trigger.
 - `test/`: configuration/HTTP checks and separate real-store integration checks.
 - [Specification](World_System_Specification.md), [schema and research](REDIS_DESIGN.md), [task tracker](TODO.md).
 

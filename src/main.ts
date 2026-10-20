@@ -16,15 +16,12 @@ valkey.on('error', () => console.error('Valkey connection error'));
 const stores = { sql: postgres, valkey, halted: false };
 
 async function checkReady() {
-  const [schema, pong, flags] = await Promise.all([
-    postgres.query('SELECT version FROM schema_migrations WHERE version = $1', [
-      '003_authority_identity.sql',
-    ]),
+  const [, pong, flags] = await Promise.all([
+    postgres.query('SELECT 1 FROM world_storage LIMIT 0'),
     valkey.withCommandOptions({ abortSignal: AbortSignal.timeout(3000) }).ping(),
     valkey.hmGet('meta', ['maintenance', 'halted']),
   ]);
-  if (schema.length !== 1 || pong !== 'PONG' || stores.halted || flags.some(Boolean))
-    throw new Error('Stores not ready');
+  if (pong !== 'PONG' || stores.halted || flags.some(Boolean)) throw new Error('Stores not ready');
 }
 
 const server = createHealthServer(checkReady, stores);
@@ -55,7 +52,7 @@ try {
   await once(server, 'listening');
   console.log(`World server listening at http://${config.host}:${config.port}`);
 } catch {
-  console.error('Startup failed. Check database URLs/services and run npm run db:migrate.');
+  console.error('Startup failed. Check database URLs/services and migration files.');
   clearInterval(supplyTimer);
   await closeStores();
   process.exitCode = 1;

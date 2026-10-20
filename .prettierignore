@@ -3,4 +3,3 @@ backups/
 research/
 .env
 package-lock.json
-migrations/
