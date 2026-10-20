@@ -1,0 +1,83 @@
+{
+  "recorded_on": "2026-10-19",
+  "server_name": "valkey",
+  "server_version": "9.1.2",
+  "allocator": "jemalloc-5.3.1",
+  "documents": 1000000,
+  "utf8_bytes_per_document": 4096,
+  "raw_text_bytes": 4096000000,
+  "carriers": 100000,
+  "documents_per_carrier": 10,
+  "persistence": "disabled; no replicas",
+  "maxmemory_bytes": 8589934592,
+  "layout": "UUID -> text hash; UUID -> carrier hash; one UUID set per carrier",
+  "excluded": [
+    "Player records",
+    "food Items",
+    "live clients",
+    "persistence/replication buffers",
+    "application memory",
+    "history/compression/deduplication"
+  ],
+  "initial_available_memory_bytes": 19491192832,
+  "validation": {
+    "distinct_insertions": 1000000,
+    "all_carrier_counts_checked": 100000,
+    "text_and_custody_samples_checked": 102,
+    "passed": true
+  },
+  "measurements": [
+    {
+      "stage": "empty",
+      "elapsed_seconds": 0.071,
+      "keys": 0,
+      "used_memory_bytes": 1038944,
+      "used_memory_rss_bytes": 19259392,
+      "used_memory_peak_bytes": 1038944,
+      "os_rss_bytes": 19484672,
+      "os_peak_rss_bytes": 19484672,
+      "os_swap_bytes": 0,
+      "mem_fragmentation_ratio": 20.87,
+      "available_memory_bytes": 19489558528
+    },
+    {
+      "stage": "one_million_text_bodies",
+      "elapsed_seconds": 9.564,
+      "keys": 1,
+      "used_memory_bytes": 5196002400,
+      "used_memory_rss_bytes": 5223079936,
+      "used_memory_peak_bytes": 5196002400,
+      "os_rss_bytes": 5264027648,
+      "os_peak_rss_bytes": 5264027648,
+      "os_swap_bytes": 0,
+      "mem_fragmentation_ratio": 1.01,
+      "available_memory_bytes": 13818175488
+    },
+    {
+      "stage": "text_plus_custody_indexes",
+      "elapsed_seconds": 20.609,
+      "keys": 100002,
+      "used_memory_bytes": 5373119024,
+      "used_memory_rss_bytes": 5482102784,
+      "used_memory_peak_bytes": 5373143552,
+      "os_rss_bytes": 5480562688,
+      "os_peak_rss_bytes": 5485772800,
+      "os_swap_bytes": 0,
+      "mem_fragmentation_ratio": 1.02,
+      "available_memory_bytes": 13449338880
+    },
+    {
+      "stage": "settled_text_plus_custody_indexes",
+      "elapsed_seconds": 22.61,
+      "keys": 100002,
+      "used_memory_bytes": 5373121072,
+      "used_memory_rss_bytes": 5467906048,
+      "used_memory_peak_bytes": 5373143552,
+      "os_rss_bytes": 5468594176,
+      "os_peak_rss_bytes": 5485772800,
+      "os_swap_bytes": 0,
+      "mem_fragmentation_ratio": 1.02,
+      "available_memory_bytes": 13407842304
+    }
+  ]
+}

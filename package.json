@@ -1,0 +1,42 @@
+{
+  "name": "world",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.14.0 <25"
+  },
+  "scripts": {
+    "dev": "node --env-file=.env --watch src/main.ts",
+    "start": "node --env-file-if-exists=.env src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "test:integration": "node --env-file=.env --test test/integration/*.test.ts",
+    "db:migrate": "node --env-file-if-exists=.env scripts/migrate.ts",
+    "client": "node --env-file=.env scripts/client.ts",
+    "backup": "node --env-file=.env scripts/recovery.ts backup",
+    "restore": "node --env-file=.env scripts/recovery.ts restore",
+    "services:up": "docker compose up -d --wait",
+    "services:down": "docker compose down",
+    "check": "npm run format:check && npm run typecheck && npm test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "bcrypt": "6.0.0",
+    "express": "5.3.0",
+    "pg": "8.23.1",
+    "redis": "6.3.0",
+    "reflect-metadata": "0.2.2",
+    "typeorm": "1.1.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bcrypt": "6.0.0",
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.2",
+    "@types/pg": "8.23.1",
+    "prettier": "3.9.10",
+    "typescript": "7.0.2"
+  }
+}

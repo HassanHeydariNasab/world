@@ -1,0 +1,1047 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import pg from 'pg';
+import { createClient } from 'redis';
+import { signup, login } from '../../src/auth.ts';
+import { createDatabase } from '../../src/database.ts';
+import type { DataSource } from 'typeorm';
+import { readConfig } from '../../src/config.ts';
+import { ApiError } from '../../src/errors.ts';
+import { createHealthServer } from '../../src/server.ts';
+import { auditWorld, backup, restore } from '../../src/recovery.ts';
+import * as actions from '../../src/world.ts';
+import { worldScript } from '../../src/valkey.ts';
+import type { Actor, Valkey, Stores } from '../../src/stores.ts';
+const exec = promisify(execFile);
+test('isolated headless world acceptance and failure checks', { timeout: 120000 }, async (t) => {
+  const config = readConfig();
+  const schema = `world_test_${randomUUID().replaceAll('-', '')}`;
+  const directory = await mkdtemp(join(tmpdir(), 'world-test-'));
+  const socket = join(directory, 'valkey.sock');
+  let processStore: ReturnType<typeof spawn> | undefined;
+  async function stopStore() {
+    if (processStore && processStore.exitCode === null) {
+      const ended = once(processStore, 'exit');
+      processStore.kill('SIGTERM');
+      await ended;
+    }
+  }
+  async function startStore() {
+    await rm(socket, { force: true });
+    processStore = spawn(
+      'valkey-server',
+      [
+        '--port',
+        '0',
+        '--unixsocket',
+        socket,
+        '--unixsocketperm',
+        '700',
+        '--dir',
+        directory,
+        '--appendonly',
+        'yes',
+        '--appendfsync',
+        'always',
+        '--maxmemory',
+        '64mb',
+        '--maxmemory-policy',
+        'noeviction',
+      ],
+      { stdio: 'ignore' },
+    );
+    await once(processStore, 'spawn');
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (processStore.exitCode !== null) throw new Error('Private Valkey failed to start');
+      if (
+        await access(socket).then(
+          () => true,
+          () => false,
+        )
+      )
+        return;
+      await delay(25);
+    }
+    throw new Error('Private Valkey startup timed out');
+  }
+  const admin = new pg.Pool({ connectionString: config.databaseUrl });
+  let sql: DataSource | undefined;
+  let client: Valkey | undefined;
+  let server: ReturnType<typeof createHealthServer> | undefined;
+  t.after(async () => {
+    if (server?.listening) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    if (client?.isOpen) client.destroy();
+    if (sql?.isInitialized) await sql.destroy();
+    await stopStore();
+    await rm(directory, { recursive: true, force: true });
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+  });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const testUrl = new URL(config.databaseUrl);
+  testUrl.searchParams.set('options', `-c search_path=${schema} -c synchronous_commit=on`);
+  await exec(process.execPath, ['scripts/migrate.ts'], {
+    env: { ...process.env, DATABASE_URL: testUrl.toString() },
+  });
+  sql = await createDatabase(testUrl.toString()).initialize();
+  await startStore();
+  client = createClient({
+    disableOfflineQueue: true,
+    socket: { path: socket, reconnectStrategy: false },
+  });
+  client.on('error', () => {});
+  await client.connect();
+  let world: Stores = { sql, valkey: client };
+  await actions.initializeWorld(world);
+  let store = client;
+  let arena = 200;
+  async function fixture(name = 'fixture'): Promise<Actor> {
+    const row = await sql!.query(
+      'INSERT INTO players(email,password_hash) VALUES ($1,$2) RETURNING id',
+      [`${randomUUID()}@example.invalid`, 'test-fixture-not-for-login'],
+    );
+    const session = await actions.createSession(world, row[0].id, name);
+    return { id: session.playerId, token: session.token };
+  }
+  async function place(a: Actor, x: number, y: number, health = 90, food = 0) {
+    const old = await store.hGetAll(`p:${a.id}`);
+    await store.hDel(`g:${old.x},${old.y}`, 'playerId');
+    const dest = await store.hGetAll(`g:${x},${y}`);
+    assert(!dest.playerId && !dest.contentId, 'fixture destination occupied');
+    await store.hDel(`g:${x},${y}`, 'food');
+    await store.hSet(`g:${x},${y}`, { playerId: a.id });
+    await store.hSet(`p:${a.id}`, {
+      x: String(x),
+      y: String(y),
+      health: String(health),
+      food: String(food),
+    });
+    await store.hIncrBy('meta', 'sumX', x - Number(old.x));
+    await store.hIncrBy('meta', 'sumY', y - Number(old.y));
+    await store.hIncrBy('meta', 'totalFood', food - Number(old.food) - Number(dest.food ?? 0));
+    await store.hSet('meta', { minX: '-10000', minY: '-10000', maxX: '10000', maxY: '10000' });
+  }
+  async function pile(x: number, y: number, food: number) {
+    const old = Number((await store.hGet(`g:${x},${y}`, 'food')) ?? 0);
+    await store.hSet(`g:${x},${y}`, { food: String(food) });
+    await store.hIncrBy('meta', 'totalFood', food - old);
+  }
+  async function snapshot() {
+    const result: Record<string, unknown> = {};
+    for (const key of (await store.keys('*')).sort()) {
+      const type = await store.type(key);
+      result[key] =
+        type === 'hash'
+          ? Object.fromEntries(Object.entries(await store.hGetAll(key)).sort())
+          : type === 'set'
+            ? (await store.sMembers(key)).sort()
+            : await store.get(key);
+    }
+    return result;
+  }
+  const rejects = (promise: Promise<unknown>, code: string) =>
+    assert.rejects(promise, (error: unknown) => error instanceof ApiError && error.code === code);
+  await t.test(
+    'spawn uses SQL identities, remote separation, food and session replacement',
+    async () => {
+      const a = await fixture('Alice'),
+        b = await fixture('Bob');
+      const ap = (await actions.getPlayer(world, a)).player,
+        bp = (await actions.getPlayer(world, b)).player;
+      assert.equal(ap.health, 100);
+      assert.equal(ap.food, 0);
+      assert(
+        Math.abs(ap.position.x - bp.position.x) + Math.abs(ap.position.y - bp.position.y) >= 10,
+      );
+      assert(
+        (await actions.getNearbyWorld(world, a, 8)).tiles.some((tile: any) => tile.item?.food > 0),
+      );
+      const login = await actions.createSession(world, a.id);
+      await rejects(actions.getPlayer(world, a), 'unauthorized');
+      assert.deepEqual(
+        (await actions.getPlayer(world, { id: a.id, token: login.token })).player,
+        ap,
+      );
+    },
+  );
+  await t.test(
+    'two contenders: exactly one enters; loser pays/collects nothing; departure food stays',
+    async () => {
+      const a = await fixture(),
+        b = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x - 1, 0, 90, 47);
+      await place(b, x + 1, 0, 90, 47);
+      await pile(x, 0, 8);
+      await pile(x - 1, 0, 30);
+      const before = await store.hGet('meta', 'totalFood');
+      const rival = createClient({ socket: { path: socket, reconnectStrategy: false } });
+      rival.on('error', () => {});
+      await rival.connect();
+      const outcomes = await Promise.allSettled([
+        actions.movePlayer(world, a, { from: { x: x - 1, y: 0 }, dx: 1, dy: 0 }),
+        actions.movePlayer({ sql: sql!, valkey: rival }, b, {
+          from: { x: x + 1, y: 0 },
+          dx: -1,
+          dy: 0,
+        }),
+      ]);
+      rival.destroy();
+      assert.equal(outcomes.filter((o) => o.status === 'fulfilled').length, 1);
+      const winner = outcomes.find((o) => o.status === 'fulfilled')!;
+      if (winner.status === 'fulfilled') {
+        assert.equal(winner.value.collected, 3);
+        assert.equal(winner.value.remainder, 5);
+      }
+      assert.equal(await store.hGet(`g:${x},0`, 'food'), '5');
+      assert.equal(await store.hGet(`g:${x - 1},0`, 'food'), '30');
+      const loser = outcomes[0]!.status === 'rejected' ? a : b;
+      const lp = (await actions.getPlayer(world, loser)).player;
+      assert.equal(lp.food, 47);
+      assert.equal(lp.health, 90);
+      assert.equal(await store.hGet('meta', 'totalFood'), before);
+      assert.equal(
+        (await actions.getPlayer(world, a)).player.position.x === x ||
+          (await actions.getPlayer(world, b)).player.position.x === x,
+        true,
+      );
+    },
+  );
+  await t.test(
+    'exact drop examples, idle reads, leaving and re-entering preserve ground food',
+    async () => {
+      for (const initial of [0, 2]) {
+        const a = await fixture();
+        const x = arena;
+        arena += 100;
+        await place(a, x, 0, 90, 8);
+        if (initial) await pile(x, 0, initial);
+        const drop = await actions.dropFood(world, a, { amount: 3 });
+        assert.equal(drop.player.food, 5);
+        assert.equal(drop.ground, initial + 3);
+        assert.equal(drop.player.health, 90);
+        for (let i = 0; i < 3; i++)
+          assert.equal((await actions.getPlayer(world, a)).player.food, 5);
+        await actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 });
+        assert.equal(await store.hGet(`g:${x},0`, 'food'), String(initial + 3));
+        await actions.eatFood(world, a, { amount: 1 });
+        const back = await actions.movePlayer(world, a, {
+          from: { x: x + 1, y: 0 },
+          dx: -1,
+          dy: 0,
+        });
+        assert.equal(back.collected, initial + 3);
+        assert.equal(back.remainder, 0);
+        assert.equal(back.player.food, 7 + initial);
+        assert.equal(await store.hGet(`g:${x},0`, 'food'), null);
+        assert.equal(await store.hGet(`g:${x},0`, 'playerId'), a.id);
+      }
+    },
+  );
+  await t.test(
+    'partial/current-tile drops, full-storage entry, eating and stale context',
+    async () => {
+      const a = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 90, 30);
+      await pile(x, 0, 90);
+      const drop = await actions.dropFood(world, a, { amount: 30 });
+      assert.equal(drop.dropped, 10);
+      assert.equal(drop.carried, 20);
+      assert.equal(drop.player.health, 90);
+      assert.equal(drop.player.position.x, x);
+      await actions.eatFood(world, a, { amount: 999 });
+      assert.equal((await actions.getPlayer(world, a)).player.food, 10);
+      assert.equal(await store.hGet(`g:${x},0`, 'food'), '100');
+      await rejects(actions.eatFood(world, a, { amount: 1 }), 'nothing_to_eat');
+      await place(a, x, 0, 90, 50);
+      await pile(x + 1, 0, 8);
+      const move = await actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 });
+      assert.equal(move.collected, 0);
+      assert.equal(move.remainder, 8);
+      const state = await snapshot();
+      await rejects(
+        actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 }),
+        'stale_position',
+      );
+      assert.deepEqual(await snapshot(), state);
+    },
+  );
+  await t.test(
+    'documents: arbitrary text, carrier controls, independent copies, stale edits, physical exchange',
+    async () => {
+      const a = await fixture(),
+        b = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0);
+      await place(b, x + 1, 0, 90, 50);
+      const original = await actions.createDocument(world, a, { content: '' });
+      const copy = await actions.copyDocument(world, a, {
+        id: original.id,
+        expectedRef: original.contentRef,
+      });
+      const edit = await actions.editDocument(world, a, {
+        id: original.id,
+        expectedRef: original.contentRef,
+        content: 'سند 🌍',
+      });
+      assert.notEqual(edit.contentRef, original.contentRef);
+      assert.equal((await actions.readDocument(world, a, { id: copy.id })).content, '');
+      await rejects(
+        actions.editDocument(world, a, {
+          id: original.id,
+          expectedRef: original.contentRef,
+          content: 'stale',
+        }),
+        'stale_document',
+      );
+      await rejects(actions.readDocument(world, b, { id: original.id }), 'not_carried');
+      await actions.dropDocument(world, a, { id: original.id });
+      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), a.id);
+      await rejects(actions.dropFood(world, a, { amount: 1 }), 'ground_full');
+      await rejects(actions.dropDocument(world, a, { id: copy.id }), 'ground_full');
+      await actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 0, dy: 1 });
+      assert.equal(await store.hGet(`g:${x},0`, 'contentId'), original.id);
+      const pickup = await actions.movePlayer(world, b, {
+        from: { x: x + 1, y: 0 },
+        dx: -1,
+        dy: 0,
+      });
+      assert.equal(pickup.documentId, original.id);
+      assert.equal(pickup.player.food, 50);
+      assert.equal((await actions.readDocument(world, b, { id: original.id })).content, 'سند 🌍');
+      await actions.deleteDocument(world, b, { id: original.id });
+      await rejects(actions.readDocument(world, b, { id: original.id }), 'not_carried');
+      assert.equal((await actions.readDocument(world, a, { id: copy.id })).content, '');
+    },
+  );
+  await t.test(
+    'mutual final-health attacks release all inventories once and retain dead occupancy',
+    async () => {
+      const a = await fixture(),
+        b = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 1, 8);
+      await place(b, x + 1, 0, 1, 7);
+      await pile(x, 0, 5);
+      const doc = await actions.createDocument(world, a, { content: 'money' });
+      const before = await store.hGet('meta', 'totalFood');
+      const attack = await actions.attackPlayer(world, a, { targetId: b.id });
+      assert.equal(attack.player.health, 0);
+      assert.equal(attack.target.health, 0);
+      assert.equal((await actions.getPlayer(world, a)).player.food, 0);
+      assert.deepEqual((await actions.getPlayer(world, a)).documents, []);
+      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), a.id);
+      assert.equal(await store.hGet(`g:${x},0`, 'food'), '5');
+      assert.equal(await store.hGet('meta', 'totalFood'), before);
+      const visitor = await fixture();
+      await place(visitor, x, -1, 90, 0);
+      const blocked = await snapshot();
+      await rejects(
+        actions.movePlayer(world, visitor, { from: { x, y: -1 }, dx: 0, dy: 1 }),
+        'occupied',
+      );
+      assert.deepEqual(await snapshot(), blocked);
+      const matching = [];
+      for (const key of await store.keys('g:*'))
+        if ((await store.hGet(key, 'contentId')) === doc.id) matching.push(key);
+      assert.equal(matching.length, 1);
+      await rejects(actions.attackPlayer(world, a, { targetId: b.id }), 'dead');
+      const respawn = await actions.respawnPlayer(world, a);
+      assert.equal(respawn.player.id, a.id);
+      assert.equal(respawn.player.health, 100);
+      assert.equal(respawn.player.food, 0);
+      assert(Math.abs(respawn.player.position.x - x) + Math.abs(respawn.player.position.y) >= 20);
+      assert.equal(await store.hGet(`g:${x},0`, 'playerId'), null);
+      assert.equal(await store.hGet(`g:${x},0`, 'food'), '5');
+      await rejects(
+        actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 }),
+        'stale_position',
+      );
+    },
+  );
+  await t.test(
+    'attack and collection validate in authority arrival order with no priority pass',
+    async () => {
+      for (const first of ['move', 'attack']) {
+        const attacker = await fixture(),
+          traveler = await fixture();
+        const x = arena;
+        arena += 100;
+        await place(attacker, x + 1, 0, 5, 0);
+        await place(traveler, x, 0, 2, 0);
+        await pile(x, 1, 3);
+        const before = await store.hGet('meta', 'totalFood');
+        const move = () => actions.movePlayer(world, traveler, { from: { x, y: 0 }, dx: 0, dy: 1 });
+        const attack = () => actions.attackPlayer(world, attacker, { targetId: traveler.id });
+        if (first === 'move') {
+          await move();
+          await rejects(attack(), 'out_of_reach');
+          assert.equal((await actions.getPlayer(world, attacker)).player.health, 5);
+          assert.equal((await actions.getPlayer(world, traveler)).player.health, 1);
+        } else {
+          await attack();
+          await move();
+          assert.equal((await actions.getPlayer(world, attacker)).player.health, 4);
+          assert.equal((await actions.getPlayer(world, traveler)).player.health, 0);
+          assert.equal((await actions.getPlayer(world, traveler)).player.food, 0);
+        }
+        assert.equal(await store.hGet('meta', 'totalFood'), before);
+      }
+    },
+  );
+  await t.test(
+    'movement death includes newly collected food and preserves destination remainder',
+    async () => {
+      const a = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 1, 47);
+      await pile(x + 1, 0, 8);
+      const before = await store.hGet('meta', 'totalFood');
+      const move = await actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 });
+      assert.equal(move.collected, 3);
+      assert.equal(move.remainder, 5);
+      assert.equal(move.player.health, 0);
+      assert.equal(move.player.food, 0);
+      assert.equal(await store.hGet(`g:${x + 1},0`, 'food'), '5');
+      assert.equal(await store.hGet('meta', 'totalFood'), before);
+      assert(
+        (
+          await Promise.all((await store.keys('g:*')).map((key) => store.hGet(key, 'food')))
+        ).includes('50'),
+      );
+    },
+  );
+  await t.test(
+    'ten-health combat fixtures match one, two and five attacker damage arithmetic',
+    async () => {
+      for (const attackers of [1, 2, 5]) {
+        const target = await fixture();
+        const x = arena;
+        arena += 100;
+        await place(target, x, 0, 10);
+        const participants = await Promise.all(Array.from({ length: attackers }, () => fixture()));
+        for (let i = 0; i < participants.length; i++) {
+          const actor = participants[i]!;
+          await place(actor, x + 1, 0, 10);
+          let result: any;
+          for (let hit = 0; hit < 10 / attackers; hit++)
+            result = await actions.attackPlayer(world, actor, { targetId: target.id });
+          assert.equal(result.player.health, 10 - 10 / attackers);
+          // Fixture relocation isolates attack costs from travel costs in the arithmetic example.
+          if (attackers > 1) await place(actor, x + 10 + i * 2, 0, result.player.health);
+        }
+        assert.equal((await actions.getPlayer(world, target)).player.health, 0);
+      }
+    },
+  );
+  await t.test(
+    'capacity-10 fixture gives 7/10/8 -> 10 carried and 5 ground; crowded death expands bounds',
+    async () => {
+      const isolated = createClient({
+        database: 3,
+        socket: { path: socket, reconnectStrategy: false },
+      });
+      isolated.on('error', () => {});
+      await isolated.connect();
+      try {
+        const row = await sql!.query(
+          'INSERT INTO players(email,password_hash) VALUES($1,$2) RETURNING id',
+          [`${randomUUID()}@example.invalid`, 'fixture'],
+        );
+        const identity = (
+          await sql!.query('SELECT authority_id FROM world_storage WHERE singleton')
+        )[0].authority_id;
+        await isolated.eval(worldScript, {
+          arguments: [
+            JSON.stringify({
+              command: {
+                type: 'init',
+                authorityId: identity,
+                capacity: 10,
+                groundCapacity: 100,
+                seed: 12345,
+                now: 0,
+              },
+            }),
+          ],
+        });
+        const model = { sql: sql!, valkey: isolated };
+        const session = await actions.createSession(model, row[0].id, 'fixture');
+        const actor = { id: session.playerId, token: session.token };
+        const old = await isolated.hGetAll(`p:${actor.id}`),
+          x = Number(old.x),
+          y = Number(old.y);
+        const existing = Number((await isolated.hGet(`g:${x + 1},${y}`, 'food')) ?? 0);
+        await isolated.hSet(`p:${actor.id}`, 'food', '7');
+        await isolated.hSet(`g:${x + 1},${y}`, 'food', '8');
+        await isolated.hIncrBy('meta', 'totalFood', 7 + 8 - existing);
+        const move = await actions.movePlayer(model, actor, { from: { x, y }, dx: 1, dy: 0 });
+        assert.equal(move.player.food, 10);
+        assert.equal(move.collected, 3);
+        assert.equal(move.remainder, 5);
+        for (const key of await isolated.keys('g:*')) await isolated.del(key);
+        await isolated.hSet(`p:${actor.id}`, { x: '-1', y: '0', health: '1', food: '5' });
+        await isolated.hSet('g:-1,0', 'playerId', actor.id);
+        await isolated.hSet('meta', {
+          minX: '-40',
+          maxX: '40',
+          minY: '-40',
+          maxY: '40',
+          sumX: '-1',
+          sumY: '0',
+          totalFood: String(81 * 81 + 5),
+        });
+        const batch = isolated.multi();
+        for (let gx = -40; gx <= 40; gx++)
+          for (let gy = -40; gy <= 40; gy++) batch.hSet(`g:${gx},${gy}`, 'food', '1');
+        await batch.exec();
+        const death = await actions.movePlayer(model, actor, {
+          from: { x: -1, y: 0 },
+          dx: 1,
+          dy: 0,
+        });
+        assert.equal(death.player.health, 0);
+        assert.equal(death.player.food, 0);
+        const extent = await isolated.hGetAll('meta');
+        assert(
+          Number(extent.minX) < -40 ||
+            Number(extent.maxX) > 40 ||
+            Number(extent.minY) < -40 ||
+            Number(extent.maxY) > 40,
+        );
+        assert.equal(Number(extent.totalFood), 81 * 81 + 5);
+        assert.equal((await auditWorld(sql!, isolated)).players, 1);
+      } finally {
+        isolated.destroy();
+      }
+    },
+  );
+  await t.test(
+    'wrong-type preflight and injected mid-commit failures preserve exact stored state',
+    async () => {
+      const a = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 90, 8);
+      let before = await snapshot();
+      const raw = await store.eval(worldScript, {
+        arguments: [
+          JSON.stringify({
+            playerId: a.id,
+            token: a.token,
+            command: { type: 'dropFood', amount: 3 },
+            failAfter: 1,
+          }),
+        ],
+      });
+      assert.equal(JSON.parse(String(raw)).error, 'store_failure');
+      assert.deepEqual(await snapshot(), before);
+      await store.set(`g:${x + 1},0`, 'wrong-type');
+      before = await snapshot();
+      await rejects(
+        actions.movePlayer(world, a, { from: { x, y: 0 }, dx: 1, dy: 0 }),
+        'invalid_state',
+      );
+      assert.deepEqual(await snapshot(), before);
+      await store.del(`g:${x + 1},0`);
+    },
+  );
+  await t.test(
+    'simultaneous text edits have one winner; SQL failure and lost custody never publish partial content',
+    async () => {
+      const a = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0);
+      const document = await actions.createDocument(world, a, { content: 'old' });
+      const edits = await Promise.allSettled(
+        ['one', 'two'].map((content) =>
+          actions.editDocument(world, a, {
+            id: document.id,
+            expectedRef: document.contentRef,
+            content,
+          }),
+        ),
+      );
+      assert.equal(edits.filter((e) => e.status === 'fulfilled').length, 1);
+      const current = await actions.readDocument(world, a, { id: document.id });
+      const unavailable = new Proxy(sql!, {
+        get(target, key) {
+          if (key === 'getRepository')
+            return () => ({
+              save: async () => {
+                throw new Error('injected SQL failure');
+              },
+            });
+          return Reflect.get(target, key, target);
+        },
+      });
+      const state = await snapshot();
+      await assert.rejects(
+        actions.editDocument({ sql: unavailable, valkey: store }, a, {
+          id: document.id,
+          expectedRef: current.contentRef,
+          content: 'lost',
+        }),
+        /injected SQL failure/,
+      );
+      assert.deepEqual(await snapshot(), state);
+      const interrupted = new Proxy(sql!, {
+        get(target, key) {
+          if (key === 'getRepository')
+            return (entity: Parameters<DataSource['getRepository']>[0]) => {
+              const repository = target.getRepository(entity);
+              return {
+                save: async (value: { content: string }) => {
+                  const result = await repository.save(value);
+                  await actions.dropDocument(world, a, { id: document.id });
+                  return result;
+                },
+              };
+            };
+          return Reflect.get(target, key, target);
+        },
+      });
+      await rejects(
+        actions.editDocument({ sql: interrupted, valkey: store }, a, {
+          id: document.id,
+          expectedRef: current.contentRef,
+          content: 'not published',
+        }),
+        'not_carried',
+      );
+      assert.equal(await store.hGet('docrefs', document.id), current.contentRef);
+      assert.equal(await store.hGet(`g:${x},0`, 'contentId'), document.id);
+    },
+  );
+  await t.test(
+    'OOM rejects writes without inventory loss; read-only resynchronization still works',
+    async () => {
+      const a = await fixture();
+      const x = arena;
+      arena += 100;
+      await place(a, x, 0, 90, 8);
+      const before = await snapshot();
+      await store.configSet('maxmemory', '1');
+      try {
+        await assert.rejects(
+          actions.eatFood(world, a, { amount: 1 }),
+          (error) => error instanceof ApiError && error.status === 503,
+        );
+        assert.equal((await actions.getPlayer(world, a)).player.food, 8);
+        assert.deepEqual(await snapshot(), before);
+      } finally {
+        await store.configSet('maxmemory', '64mb');
+      }
+    },
+  );
+  await t.test(
+    'HTTP signup/login, password hashes, private views and forged commands',
+    async () => {
+      server = createHealthServer(async () => {}, world);
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert(address && typeof address !== 'string');
+      const base = `http://127.0.0.1:${address.port}`;
+      const credentials = {
+        email: `${randomUUID()}@example.invalid`,
+        password: 'test password long enough',
+        name: 'Alice',
+      };
+      async function post(path: string, data: unknown, headers: Record<string, string> = {}) {
+        return fetch(base + path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...headers },
+          body: JSON.stringify(data),
+        });
+      }
+      const signup = await post('/auth/signup', credentials);
+      assert.equal(signup.status, 200);
+      const registered = (await signup.json()) as any;
+      const headers = {
+        'x-player-id': registered.playerId,
+        authorization: `Bearer ${registered.token}`,
+      };
+      const me = await fetch(base + '/me', { headers });
+      assert.equal(me.status, 200);
+      assert(!JSON.stringify(await me.json()).includes(registered.token));
+      const row = await sql!.query('SELECT email,password_hash FROM players WHERE id=$1', [
+        registered.playerId,
+      ]);
+      assert.equal(row[0].email, credentials.email.toLowerCase());
+      assert.match(row[0].password_hash, /^\$2b\$12\$/);
+      assert(!row[0].password_hash.includes(credentials.password));
+      assert.equal((await post('/auth/signup', credentials)).status, 409);
+      assert.equal(
+        (await post('/auth/signup', { ...credentials, password: 'a'.repeat(73) })).status,
+        400,
+      );
+      assert.equal(
+        (await post('/auth/login', { email: credentials.email, password: '🌍'.repeat(19) })).status,
+        400,
+      );
+      assert.equal((await post('/auth/logout', { health: 100 }, headers)).status, 400);
+      assert.equal((await post('/commands', { type: 'eat', amount: 1 }, headers)).status, 404);
+      for (const body of ['{', Buffer.from([0x7b, 0x22, 0xc3, 0x28, 0x22, 0x7d])]) {
+        const response = await fetch(base + '/eat', {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body,
+        });
+        assert.equal(response.status, 400);
+        assert.equal(((await response.json()) as { error: string }).error, 'invalid_json');
+      }
+      assert.equal(
+        (
+          await fetch(base + '/eat', {
+            method: 'POST',
+            headers: { ...headers, 'content-type': 'text/plain' },
+            body: '{}',
+          })
+        ).status,
+        415,
+      );
+      assert.equal(
+        (await post('/documents/create', { content: 'x'.repeat(1024 * 1024) }, headers)).status,
+        413,
+      );
+      const invalid = await post('/eat', { amount: 1, health: 100 }, headers);
+      assert.equal(invalid.status, 400);
+      assert.deepEqual(await invalid.json(), { error: 'invalid_input' });
+      const rejectedPassword = 'private-invalid-password-' + 'x'.repeat(73);
+      const rejected = await post('/auth/login', {
+        email: credentials.email,
+        password: rejectedPassword,
+      });
+      assert.equal(rejected.status, 400);
+      const rejectedBody = await rejected.text();
+      assert.deepEqual(JSON.parse(rejectedBody), { error: 'invalid_input' });
+      assert(!rejectedBody.includes(rejectedPassword));
+      assert(!rejectedBody.includes(credentials.email));
+      const invalidNested = await post(
+        '/move',
+        { from: { x: 0, y: 0, health: 100 }, dx: 1, dy: 0 },
+        headers,
+      );
+      assert.equal(invalidNested.status, 400);
+      assert.equal((await post('/eat', { amount: '1' }, headers)).status, 400);
+      const bad = await post('/auth/login', {
+        email: credentials.email,
+        password: 'wrong password long enough',
+      });
+      assert.equal(bad.status, 401);
+      const login = await post('/auth/login', {
+        email: credentials.email,
+        password: credentials.password,
+      });
+      assert.equal(login.status, 200);
+      assert.equal((await fetch(base + '/me', { headers })).status, 401);
+      const fresh = (await login.json()) as any;
+      const freshHeaders = { ...headers, authorization: `Bearer ${fresh.token}` };
+      const view = await fetch(base + '/view?radius=8', { headers: freshHeaders });
+      assert.equal(view.status, 200);
+      const rendered = JSON.stringify(await view.json());
+      assert(
+        !rendered.includes('token') &&
+          !rendered.includes('password_hash') &&
+          !rendered.includes('email'),
+      );
+      const logout = await post('/auth/logout', {}, freshHeaders);
+      assert.equal(logout.status, 200);
+      assert.equal((await fetch(base + '/me', { headers: freshHeaders })).status, 401);
+      const child = spawn(process.execPath, ['scripts/client.ts'], {
+        env: {
+          ...process.env,
+          WORLD_EMAIL: credentials.email,
+          WORLD_PASSWORD: credentials.password,
+          WORLD_API_URL: base,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '',
+        stderr = '';
+      child.stdout.on('data', (chunk) => (stdout += chunk));
+      child.stderr.on('data', (chunk) => (stderr += chunk));
+      child.stdin.end('me\nview\n');
+      const [exit] = await once(child, 'exit');
+      assert.equal(exit, 0, stderr);
+      assert(stdout.includes('Alice'));
+      assert(!stdout.includes('"token"'));
+      const attempts = await Promise.all(
+        [1, 2, 3].map(() =>
+          post('/auth/login', { email: credentials.email, password: 'wrong password long enough' }),
+        ),
+      );
+      assert(attempts.some((response) => response.status === 503));
+      assert(attempts.some((response) => response.status === 401));
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    },
+  );
+  await t.test(
+    'supply is bounded, counts hoards and never catches up missed intervals',
+    async () => {
+      const now = Math.floor(Date.now() / 1000);
+      await store.hSet('meta', 'lastSupply', String(now - 6000));
+      const before = Number(await store.hGet('meta', 'totalFood'));
+      const count = Number(await store.hGet('meta', 'players'));
+      const result = await actions.replenishFood(world, now);
+      assert(result.generated <= 20 * Math.max(1, count));
+      assert.equal(Number(await store.hGet('meta', 'totalFood')), before + result.generated);
+      assert.equal((await actions.replenishFood(world, now)).generated, 0);
+    },
+  );
+  await t.test(
+    'SIGKILL and AOF recovery preserve acknowledged Players, token, food, inventory and SQL references',
+    async () => {
+      const a = await fixture();
+      const document = await actions.createDocument(world, a, { content: 'persistent سند' });
+      const before = await actions.getPlayer(world, a);
+      client!.destroy();
+      const crashed = once(processStore!, 'exit');
+      processStore!.kill('SIGKILL');
+      await crashed;
+      await startStore();
+      client = createClient({
+        disableOfflineQueue: true,
+        socket: { path: socket, reconnectStrategy: false },
+      });
+      client.on('error', () => {});
+      await client.connect();
+      store = client;
+      world = { sql: sql!, valkey: client };
+      await actions.initializeWorld(world);
+      assert.deepEqual(await actions.getPlayer(world, a), before);
+      assert.equal(
+        (await actions.readDocument(world, a, { id: document.id })).content,
+        'persistent سند',
+      );
+    },
+  );
+  await t.test(
+    'whole-world audit: unique locations, SQL references, food conservation and integer counters',
+    async () => {
+      let totalFood = 0,
+        count = 0,
+        sumX = 0,
+        sumY = 0;
+      const locations = new Map<string, string>();
+      const sqlIds = new Set(
+        (await sql!.query('SELECT id FROM documents')).map((r: { id: string }) => r.id),
+      );
+      const sqlRefs = new Set(
+        (await sql!.query('SELECT content_ref FROM document_content')).map(
+          (r: { content_ref: string }) => r.content_ref,
+        ),
+      );
+      for (const key of await store.keys('p:*')) {
+        const p = await store.hGetAll(key),
+          id = key.slice(2);
+        assert.equal(await store.hGet(`g:${p.x},${p.y}`, 'playerId'), id);
+        assert(Number.isSafeInteger(Number(p.x)) && Number.isSafeInteger(Number(p.y)));
+        assert(
+          Number(p.health) >= 0 &&
+            Number(p.health) <= 100 &&
+            Number(p.food) >= 0 &&
+            Number(p.food) <= 50,
+        );
+        count++;
+        sumX += Number(p.x);
+        sumY += Number(p.y);
+        totalFood += Number(p.food);
+        for (const paper of await store.sMembers(`pd:${id}`)) {
+          assert(!locations.has(paper));
+          locations.set(paper, key);
+          if (Number(p.health) === 0) assert.fail('dead Player retains papers');
+        }
+      }
+      for (const key of await store.keys('g:*')) {
+        const g = await store.hGetAll(key);
+        assert(Object.keys(g).length > 0);
+        assert(!(g.food && g.contentId));
+        if (g.food) {
+          assert(Number(g.food) > 0 && Number(g.food) <= 100);
+          totalFood += Number(g.food);
+        }
+        if (g.playerId) {
+          const p = await store.hGetAll(`p:${g.playerId}`);
+          assert.equal(key, `g:${p.x},${p.y}`);
+        }
+        if (g.contentId) {
+          assert(!locations.has(g.contentId));
+          locations.set(g.contentId, key);
+        }
+      }
+      const refs = await store.hGetAll('docrefs');
+      for (const [id, ref] of Object.entries(refs)) {
+        assert(sqlIds.has(id));
+        assert(sqlRefs.has(ref));
+        assert(locations.has(id));
+      }
+      assert.equal(locations.size, Object.keys(refs).length);
+      const meta = await store.hGetAll('meta');
+      assert.equal(Number(meta.totalFood), totalFood);
+      assert.equal(Number(meta.players), count);
+      assert.equal(Number(meta.sumX), sumX);
+      assert.equal(Number(meta.sumY), sumY);
+      assert.deepEqual(await auditWorld(sql!, store), {
+        players: count,
+        food: totalFood,
+        documents: locations.size,
+      });
+    },
+  );
+  await t.test(
+    'coordinated backup/restore: fencing, checksums, empty targets, and failure quarantine',
+    async () => {
+      const missing = createClient({
+        database: 4,
+        socket: { path: socket, reconnectStrategy: false },
+      });
+      missing.on('error', () => {});
+      await missing.connect();
+      try {
+        await rejects(actions.initializeWorld({ sql: sql!, valkey: missing }), 'authority_missing');
+        assert.equal(await missing.dbSize(), 0);
+      } finally {
+        missing.destroy();
+      }
+      const credentials = {
+        email: `${randomUUID()}@example.invalid`,
+        password: 'backup password long enough',
+        name: 'Recovered',
+      };
+      const registered = await signup(world, credentials);
+      const a = { id: registered.playerId, token: registered.token };
+      const document = await actions.createDocument(world, a, { content: 'backup سند' });
+      await store.hSet('meta', 'maintenance', 'test-fence');
+      try {
+        await rejects(actions.renamePlayer(world, a, { name: 'blocked' }), 'maintenance');
+        assert.equal((await actions.getPlayer(world, a)).player.id, a.id);
+      } finally {
+        await store.hDel('meta', 'maintenance');
+      }
+      const before = await snapshot(),
+        destination = join(directory, 'snapshot');
+      const summary = await backup(sql!, store, testUrl.toString(), destination);
+      assert.deepEqual(await snapshot(), before);
+      assert.equal((await stat(destination)).mode & 0o777, 0o700);
+      assert.equal((await stat(join(destination, 'postgres.dump'))).mode & 0o777, 0o600);
+      const original = await readFile(join(destination, 'manifest.json'), 'utf8');
+      const targetDb = `world_restore_${randomUUID().replaceAll('-', '')}`;
+      await admin.query(`CREATE DATABASE ${targetDb}`);
+      const targetUrl = new URL(testUrl);
+      targetUrl.pathname = `/${targetDb}`;
+      const targetSql = await createDatabase(targetUrl.toString()).initialize();
+      const targetStore = createClient({
+        database: 1,
+        socket: { path: socket, reconnectStrategy: false },
+      });
+      targetStore.on('error', () => {});
+      await targetStore.connect();
+      try {
+        await writeFile(
+          join(destination, 'manifest.json'),
+          JSON.stringify({ ...JSON.parse(original), postgres: 'broken' }),
+        );
+        await assert.rejects(
+          restore(targetSql, targetStore, targetUrl.toString(), destination),
+          /checksum mismatch/,
+        );
+        assert.equal(await targetStore.dbSize(), 0);
+        await writeFile(join(destination, 'manifest.json'), original);
+        await targetSql.query(
+          'CREATE FUNCTION public.restore_blocker() RETURNS integer LANGUAGE SQL AS $$SELECT 1$$',
+        );
+        await assert.rejects(
+          restore(targetSql, targetStore, targetUrl.toString(), destination),
+          /empty PostgreSQL/,
+        );
+        await targetSql.query('DROP FUNCTION public.restore_blocker()');
+        assert.deepEqual(
+          await restore(targetSql, targetStore, targetUrl.toString(), destination),
+          summary,
+        );
+        const restored = { sql: targetSql, valkey: targetStore };
+        await actions.initializeWorld(restored);
+        assert.deepEqual(await actions.getPlayer(restored, a), await actions.getPlayer(world, a));
+        assert.equal(
+          (await actions.readDocument(restored, a, { id: document.id })).content,
+          'backup سند',
+        );
+        const recoveredSession = await login(restored, {
+          email: credentials.email,
+          password: credentials.password,
+        });
+        assert.equal(recoveredSession.playerId, a.id);
+        const recoveredActor = { id: a.id, token: recoveredSession.token };
+        await assert.rejects(
+          restore(targetSql, targetStore, targetUrl.toString(), destination),
+          /empty PostgreSQL/,
+        );
+        assert.equal((await actions.getPlayer(restored, recoveredActor)).player.id, a.id);
+        await targetStore.hSet(`p:${a.id}`, 'x', '1');
+        await rejects(
+          actions.initializeWorld({ sql: targetSql, valkey: targetStore }),
+          'authority_halted',
+        );
+        assert.equal(await targetStore.hGet('meta', 'halted'), '1');
+      } finally {
+        targetStore.destroy();
+        await targetSql.destroy();
+        await admin.query(`DROP DATABASE ${targetDb}`);
+      }
+      const failedDb = `world_restore_${randomUUID().replaceAll('-', '')}`;
+      await admin.query(`CREATE DATABASE ${failedDb}`);
+      const failedUrl = new URL(testUrl);
+      failedUrl.pathname = `/${failedDb}`;
+      const failedSql = await createDatabase(failedUrl.toString()).initialize();
+      const failedStore = createClient({
+        database: 2,
+        socket: { path: socket, reconnectStrategy: false },
+      });
+      failedStore.on('error', () => {});
+      await failedStore.connect();
+      try {
+        const broken = new Proxy(failedStore, {
+          get(target, key) {
+            if (key === 'restore')
+              return async () => {
+                throw new Error('injected restore failure');
+              };
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        await assert.rejects(
+          restore(failedSql, broken, failedUrl.toString(), destination),
+          /injected restore failure/,
+        );
+        assert(await failedStore.hGet('meta', 'maintenance'));
+        await rejects(
+          actions.initializeWorld({ sql: failedSql, valkey: failedStore }),
+          'maintenance',
+        );
+      } finally {
+        failedStore.destroy();
+        await failedSql.destroy();
+        await admin.query(`DROP DATABASE ${failedDb}`);
+      }
+    },
+  );
+});

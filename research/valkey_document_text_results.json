@@ -1,0 +1,47 @@
+{
+  "recorded_on": "2026-10-19",
+  "server_name": "valkey",
+  "server_version": "9.1.2",
+  "allocator": "jemalloc-5.3.1",
+  "persistence": "disabled for isolated text allocation measurement",
+  "layout": "One content:{world} hash, UUID fields, raw valid UTF-8 bodies; no compression, history, deduplication, or custody indexes",
+  "empty_baseline_bytes": 1038528,
+  "measurements": [
+    {
+      "documents": 10000,
+      "utf8_bytes_per_document": 256,
+      "text_hash_memory_usage": 3826824,
+      "used_memory": 4984752,
+      "increment_over_empty": 3946224,
+      "bytes_per_text_entry": 394.6224,
+      "encoding": "hashtable"
+    },
+    {
+      "documents": 10000,
+      "utf8_bytes_per_document": 1024,
+      "text_hash_memory_usage": 13426824,
+      "used_memory": 14619536,
+      "increment_over_empty": 13581008,
+      "bytes_per_text_entry": 1358.1008,
+      "encoding": "hashtable"
+    },
+    {
+      "documents": 10000,
+      "utf8_bytes_per_document": 4096,
+      "text_hash_memory_usage": 51826824,
+      "used_memory": 53019536,
+      "increment_over_empty": 51981008,
+      "bytes_per_text_entry": 5198.1008,
+      "encoding": "hashtable"
+    },
+    {
+      "documents": 10000,
+      "utf8_bytes_per_document": 8192,
+      "text_hash_memory_usage": 103026824,
+      "used_memory": 104254096,
+      "increment_over_empty": 103215568,
+      "bytes_per_text_entry": 10321.5568,
+      "encoding": "hashtable"
+    }
+  ]
+}

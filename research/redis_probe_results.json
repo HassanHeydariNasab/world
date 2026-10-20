@@ -1,0 +1,96 @@
+{
+  "redis_version": "7.2.5",
+  "allocator": "jemalloc-5.3.0",
+  "persistence": "disabled for isolated memory measurement",
+  "empty_baseline_bytes": 1281928,
+  "movement_probe": {
+    "races": 100,
+    "concurrent_attempts": 200,
+    "passed": true,
+    "scope": "partial-food move, index consistency, bad token/vector"
+  },
+  "assumptions": {
+    "player_name_bytes": 16,
+    "token_bytes": 64,
+    "uuid_bytes": 36,
+    "food_per_player": 200,
+    "typical_food_pile": 30,
+    "indexes": [
+      "player occupancy",
+      "token lookup",
+      "ground food",
+      "document custody",
+      "per-carrier document set"
+    ],
+    "excluded": [
+      "document text",
+      "connections at MMO scale",
+      "AOF/replica buffers",
+      "fork copy-on-write",
+      "spatial subscription indexes",
+      "application RAM"
+    ]
+  },
+  "measurements": [
+    {
+      "label": "world",
+      "players": 10000,
+      "food_piles": 66667,
+      "documents_metadata_only": 0,
+      "keys": 10003,
+      "used_memory": 12521424,
+      "increment_over_empty": 11239496,
+      "used_memory_rss": 27635712,
+      "player_memory_usage": 296,
+      "player_encoding": "listpack"
+    },
+    {
+      "label": "world",
+      "players": 100000,
+      "food_piles": 666667,
+      "documents_metadata_only": 0,
+      "keys": 100003,
+      "used_memory": 111049912,
+      "increment_over_empty": 109767984,
+      "used_memory_rss": 133017600,
+      "player_memory_usage": 296,
+      "player_encoding": "listpack"
+    },
+    {
+      "label": "with_document_metadata",
+      "players": 100000,
+      "food_piles": 666667,
+      "documents_metadata_only": 100000,
+      "keys": 200004,
+      "used_memory": 142520872,
+      "increment_over_empty": 141238944,
+      "used_memory_rss": 160673792,
+      "player_memory_usage": 296,
+      "player_encoding": "listpack"
+    },
+    {
+      "label": "with_document_metadata",
+      "players": 100000,
+      "food_piles": 666667,
+      "documents_metadata_only": 1000000,
+      "keys": 200004,
+      "used_memory": 304536616,
+      "increment_over_empty": 303254688,
+      "used_memory_rss": 369627136,
+      "player_memory_usage": 296,
+      "player_encoding": "listpack"
+    },
+    {
+      "label": "128_byte_names_with_document_metadata",
+      "players": 100000,
+      "food_piles": 666667,
+      "documents_metadata_only": 1000000,
+      "keys": 200004,
+      "used_memory": 358136584,
+      "increment_over_empty": 356854656,
+      "used_memory_rss": 394268672,
+      "player_memory_usage": 560,
+      "player_encoding": "hashtable"
+    }
+  ]
+}
