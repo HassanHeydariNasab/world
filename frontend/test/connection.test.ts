@@ -25,11 +25,13 @@ test(
     const address = server.address() as { port: number };
     let snapshots = 0,
       received = 0;
+    const avatars: string[] = [];
     const fetchMock = t.mock.method(globalThis, 'fetch', async () => {
       throw new Error('HTTP gameplay is forbidden');
     });
     server.on('connection', (ws) => {
       ws.send(JSON.stringify(state));
+      ws.send(JSON.stringify({ type: 'avatar', playerId: 'player' }));
       ws.on('message', (raw) => {
         received++;
         const message = JSON.parse(raw.toString());
@@ -46,6 +48,7 @@ test(
       });
     });
     const connection = new WorldConnection(`ws://127.0.0.1:${address.port}`, {
+      avatar: (id) => avatars.push(id),
       state: () => {
         snapshots++;
       },
@@ -76,6 +79,7 @@ test(
     );
     await waitFor(2);
     assert.equal(received, 2);
+    assert.deepEqual(avatars, ['player', 'player', 'player', 'player']);
     assert.equal(fetchMock.mock.callCount(), 0);
   },
 );
@@ -90,6 +94,7 @@ test(
     let ready = false;
     server.on('connection', (ws) => ws.send(JSON.stringify(state)));
     const connection = new WorldConnection(`ws://127.0.0.1:${address.port}`, {
+      avatar: () => {},
       state: () => {
         ready = true;
       },

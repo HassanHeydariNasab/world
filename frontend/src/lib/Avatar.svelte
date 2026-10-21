@@ -1,16 +1,23 @@
 <script lang="ts">
   import { UserRound, X } from '@lucide/svelte';
   import { serverUrl } from './world.ts';
-  let { url, dead = false }: { url?: string | null; dead?: boolean } = $props();
+  let {
+    url,
+    dead = false,
+    refresh = 0,
+  }: { url?: string | null; dead?: boolean; refresh?: number } = $props();
   let failed = $state(false);
   $effect(() => {
     url;
+    refresh;
     failed = false;
   });
 </script>
 
-{#if url && !failed}<img src={serverUrl(url).href} alt="" onerror={() => (failed = true)} />
-{:else if dead}<X aria-hidden="true" />{:else}<UserRound aria-hidden="true" />{/if}
+{#key refresh}
+  {#if url && !failed}<img src={serverUrl(url).href} alt="" onerror={() => (failed = true)} />
+  {:else if dead}<X aria-hidden="true" />{:else}<UserRound aria-hidden="true" />{/if}
+{/key}
 
 <style>
   img {

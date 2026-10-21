@@ -5,6 +5,7 @@ import { EmailIdentity1792368000001 } from '../migrations/1792368000001-EmailIde
 import { AuthorityIdentity1792368000002 } from '../migrations/1792368000002-AuthorityIdentity.ts';
 import { PlayerAvatar1792454400000 } from '../migrations/1792454400000-PlayerAvatar.ts';
 import { mergeDocumentsMigration } from '../migrations/1792454400001-MergeDocuments.ts';
+import { PlayerAvatarKey1792540800000 } from '../migrations/1792540800000-PlayerAvatarKey.ts';
 import type { Valkey } from './stores.ts';
 
 export const Account = new EntitySchema<{ id: string; email: string; password_hash: string }>({
@@ -36,6 +37,7 @@ export function createDatabase(url: string, valkey?: Valkey) {
       AuthorityIdentity1792368000002,
       PlayerAvatar1792454400000,
       mergeDocumentsMigration(valkey),
+      PlayerAvatarKey1792540800000,
     ],
     migrationsRun: true,
     synchronize: false,

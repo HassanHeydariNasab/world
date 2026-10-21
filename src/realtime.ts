@@ -32,10 +32,10 @@ const messageSchema = z.strictObject({
 
 export function attachRealtime(server: Server, stores: Stores, frontendOrigin: string) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: documentRequestLimit });
-  const updates = new Set<() => void>();
+  const updates = new Set<(avatarPlayerId?: string) => void>();
   // shortcut: recheck subscribed views per change; add spatial fanout when measured load needs it.
-  const unsubscribe = onWorldChange(stores, () => {
-    for (const update of updates) update();
+  const unsubscribe = onWorldChange(stores, (avatarPlayerId) => {
+    for (const update of updates) update(avatarPlayerId);
   });
   server.on('upgrade', (request, socket, head) => {
     if (request.url !== '/socket') {
@@ -57,6 +57,7 @@ export function attachRealtime(server: Server, stores: Stores, frontendOrigin: s
       return;
     }
     sockets.handleUpgrade(request, socket, head, (ws) => {
+      let visiblePlayers = new Set<string>();
       let updating = false,
         dirty = true,
         executing = false,
@@ -85,6 +86,10 @@ export function attachRealtime(server: Server, stores: Stores, frontendOrigin: s
               dirty = true;
               break;
             }
+            visiblePlayers = new Set([
+              actor.id,
+              ...view.tiles.flatMap((tile: any) => (tile.player ? [tile.player.id] : [])),
+            ]);
             const snapshot = JSON.stringify({ current, view });
             if (snapshot !== previous) {
               send({ type: 'state', current, view });
@@ -101,7 +106,9 @@ export function attachRealtime(server: Server, stores: Stores, frontendOrigin: s
           updating = false;
         }
       }
-      const notify = () => {
+      const notify = (avatarPlayerId?: string) => {
+        if (avatarPlayerId && visiblePlayers.has(avatarPlayerId))
+          send({ type: 'avatar', playerId: avatarPlayerId });
         void update();
       };
       updates.add(notify);

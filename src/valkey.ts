@@ -4,7 +4,7 @@ import { ApiError } from './errors.ts';
 import type { Actor, Stores } from './stores.ts';
 
 const changes = new WeakMap<Stores, EventEmitter>();
-export function onWorldChange(stores: Stores, listener: () => void) {
+export function onWorldChange(stores: Stores, listener: (avatarPlayerId?: string) => void) {
   let events = changes.get(stores);
   if (!events) {
     events = new EventEmitter();
@@ -16,8 +16,8 @@ export function onWorldChange(stores: Stores, listener: () => void) {
   };
 }
 
-export function notifyWorldChange(stores: Stores) {
-  changes.get(stores)?.emit('change');
+export function notifyWorldChange(stores: Stores, avatarPlayerId?: string) {
+  changes.get(stores)?.emit('change', avatarPlayerId);
 }
 
 export const worldScript = await readFile(new URL('./world.lua', import.meta.url), 'utf8');

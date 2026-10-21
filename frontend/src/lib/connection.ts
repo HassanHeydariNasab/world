@@ -1,6 +1,7 @@
 import { RequestError, type PlayerState, type View } from './world.ts';
 
 type Hooks = {
+  avatar: (playerId: string) => void;
   state: (current: PlayerState, view: View) => void;
   status: (connected: boolean) => void;
   ended: () => void;
@@ -36,8 +37,15 @@ export class WorldConnection {
         const message = JSON.parse(String(event.data));
         if (message.type === 'state') {
           this.hooks.state(message.current, message.view);
+          if (!this.ready) {
+            const ids = new Set<string>([message.current.player.id]);
+            for (const tile of message.view.tiles) if (tile.player) ids.add(tile.player.id);
+            for (const id of ids) this.hooks.avatar(id);
+          }
           this.ready = true;
           this.hooks.status(true);
+        } else if (message.type === 'avatar') {
+          this.hooks.avatar(message.playerId);
         } else if (message.type === 'result') {
           const pending = this.pending.get(message.id);
           if (!pending) return;

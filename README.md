@@ -82,7 +82,7 @@ The browser connects directly to the world server for authentication, WebSockets
 
 For Compose, set `VITE_WORLD_SERVER_URL` in the root `.env` to the API address reachable by the browser, then run `docker compose up -d --build --wait`. This build argument is public and must contain no secrets. Both images exclude local environment files and run as the non-root `node` user. The backend connects to PostgreSQL, Valkey and RustFS by their Compose service names; browser requests use the published API address.
 
-The Avatar button uploads JPEG, PNG or WebP images up to 2 MiB. The API validates and re-encodes them as 256×256 WebP, strips metadata, stores them privately in RustFS and publishes the new avatar to nearby players over WebSocket. S3 credentials stay on the world server; public immutable image URLs are served directly from its `/avatars/` route. PostgreSQL stores the account's avatar reference, outside the canonical physical Player model. Replaced or unpublished image objects are retained for now.
+The Avatar button uploads JPEG, PNG or WebP images up to 2 MiB. The API validates and re-encodes them as 256×256 WebP, strips metadata, and overwrites the private RustFS object whose key is the player's UUID. Public images are served directly at `/avatars/<player UUID>` with caching disabled; WebSocket notifications refresh connected clients after uploads. Player responses derive this URL from the UUID without querying PostgreSQL. Players without an image show the default icon. Startup migration copies existing avatars to their UUID keys before removing the SQL references; old versioned objects are retained. S3 credentials stay on the world server.
 
 All gameplay commands and document reads travel over the socket. The server pushes the player's state and 8-tile local view after world mutations, only sending a subscription when its snapshot changes. There is no browser polling or manual refresh. The current single-process API publishes changes from its HTTP/WS actions and food supply; external direct store writes and mutations in other API processes are not subscription sources. Every change currently rechecks active views; spatial fanout and cross-process pub/sub are deferred until needed for measured load.
 
@@ -167,7 +167,7 @@ Schema validation failures return HTTP 400 with `{error:"invalid_input"}`; submi
 
 ## Durability, backup and restore
 
-Avatar image bytes live in RustFS and are **not included** in the SQL/Valkey backup below. Back up and restore the RustFS volume separately alongside the SQL avatar references.
+Avatar image bytes live in RustFS and are **not included** in the SQL/Valkey backup below. Back up and restore the RustFS volume separately; avatar object keys are player UUIDs.
 
 The initial contract is one standalone Valkey primary with noeviction, AOF appendfsync always, and a checked local `WAITAOF` before acknowledging mutations. PostgreSQL writes use synchronous_commit on. Actions plan their complete effects, validate state/types, then update only changed fields in one Lua execution. A failed command compensates fields already written; unsuccessful compensation quarantines the authority. Startup audits references, occupancy and conserved counters before serving actions. No automatic replica promotion/failover is configured.
 

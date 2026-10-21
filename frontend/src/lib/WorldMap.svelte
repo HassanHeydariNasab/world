@@ -5,6 +5,7 @@
   let {
     player,
     view,
+    avatarRefresh,
     selected,
     disabled,
     onselect,
@@ -12,6 +13,7 @@
   }: {
     player: Player;
     view: View;
+    avatarRefresh: Record<string, number>;
     selected: Position | null;
     disabled: boolean;
     onselect: (position: Position) => void;
@@ -58,7 +60,11 @@
       {#if tile?.item}<span class="food"><Wheat aria-hidden="true" /></span>{/if}
       {#if tile?.documentId}<span class="paper"><FileText aria-hidden="true" /></span>{/if}
       {#if tile?.player}<span class="person" class:dead={tile.player.health === 0}
-          ><Avatar url={tile.player.avatarUrl} dead={tile.player.health === 0} /></span
+          ><Avatar
+            url={tile.player.avatarUrl}
+            dead={tile.player.health === 0}
+            refresh={avatarRefresh[tile.player.id]}
+          /></span
         >{/if}
     </button>
   {/each}

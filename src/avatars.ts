@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { ApiError } from './errors.ts';
+import { uuidSchema } from './validation.ts';
 import { queryWorld, notifyWorldChange } from './valkey.ts';
 import type { Actor, Stores } from './stores.ts';
 
@@ -36,15 +36,8 @@ export function createAvatarStorage(
   };
 }
 
-export async function decoratePlayers(stores: Stores, players: Record<string, any>[]) {
-  if (!players.length) return;
-  const rows: { id: string; avatar_key: string | null }[] = await stores.sql.query(
-    'SELECT id, avatar_key FROM players WHERE id=ANY($1::uuid[])',
-    [players.map((player) => player.id)],
-  );
-  const keys = new Map(rows.map((row) => [row.id, row.avatar_key]));
-  for (const player of players)
-    player.avatarUrl = keys.get(player.id) ? `/avatars/${keys.get(player.id)}` : null;
+export function decoratePlayers(players: Record<string, any>[]) {
+  for (const player of players) player.avatarUrl = `/avatars/${player.id}`;
 }
 
 export async function normalizeAvatar(input: Buffer) {
@@ -67,20 +60,19 @@ export async function uploadAvatar(stores: Stores, actor: Actor, input: Buffer) 
   active++;
   try {
     const body = await normalizeAvatar(input);
-    const key = `${actor.id}/${randomUUID()}.webp`;
+    const key = actor.id;
     await stores.avatars.client.send(
       new PutObjectCommand({
         Bucket: stores.avatars.bucket,
         Key: key,
         Body: body,
         ContentType: 'image/webp',
+        CacheControl: 'no-store',
       }),
       { abortSignal: AbortSignal.timeout(10_000) },
     );
     await queryWorld(stores, actor, { type: 'me' });
-    // shortcut: replaced/unpublished objects are retained; add cleanup when storage growth warrants it.
-    await stores.sql.query('UPDATE players SET avatar_key=$1 WHERE id=$2', [key, actor.id]);
-    notifyWorldChange(stores);
+    notifyWorldChange(stores, actor.id);
     return { avatarUrl: `/avatars/${key}` };
   } finally {
     active--;
@@ -89,10 +81,11 @@ export async function uploadAvatar(stores: Stores, actor: Actor, input: Buffer) 
 
 export async function readAvatar(storage: AvatarStorage | undefined, key: string) {
   if (!storage) throw new ApiError(503, 'avatars_unavailable');
-  if (!/^[0-9a-f-]{36}\/[0-9a-f-]{36}\.webp$/.test(key)) throw new ApiError(404, 'not_found');
+  const parsed = uuidSchema.safeParse(key);
+  if (!parsed.success) throw new ApiError(404, 'not_found');
   try {
     const result = await storage.client.send(
-      new GetObjectCommand({ Bucket: storage.bucket, Key: key }),
+      new GetObjectCommand({ Bucket: storage.bucket, Key: parsed.data }),
       { abortSignal: AbortSignal.timeout(10_000) },
     );
     if (!result.Body) throw new ApiError(404, 'not_found');

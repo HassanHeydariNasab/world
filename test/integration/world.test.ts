@@ -1172,6 +1172,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       const actor = await fixture('Avatar player');
       const api = createHealthServer(async () => {}, world);
       world.avatars = storage;
+      let ws: WebSocket | undefined;
       try {
         await storage.client.send(new CreateBucketCommand({ Bucket: storage.bucket }));
         api.listen(0, '127.0.0.1');
@@ -1188,13 +1189,33 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           origin: process.env.FRONTEND_ORIGIN ?? 'http://127.0.0.1:5173',
           cookie: `world_session=${encodeURIComponent(JSON.stringify({ playerId: actor.id, token: actor.token }))}`,
         };
+        ws = new WebSocket(base.replace('http:', 'ws:') + '/socket', { headers });
+        const messages: any[] = [];
+        ws.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
+        async function waitForAvatar() {
+          for (let i = 0; i < 200; i++) {
+            if (
+              messages.some((message) => message.type === 'avatar' && message.playerId === actor.id)
+            )
+              return;
+            await delay(10);
+          }
+          assert.fail('Avatar refresh notification missing');
+        }
+        await once(ws, 'message');
+        const missing = await fetch(`${base}/avatars/${actor.id}`);
+        assert.equal(missing.status, 404);
+        assert.equal(missing.headers.get('cache-control'), 'no-store');
         const upload = await fetch(`${base}/avatar`, { method: 'POST', headers, body: image });
         assert.equal(upload.status, 200);
         const { avatarUrl } = (await upload.json()) as { avatarUrl: string };
-        assert.match(avatarUrl, /^\/avatars\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.webp$/);
-        const current = await actions.getPlayer(world, actor);
+        assert.equal(avatarUrl, `/avatars/${actor.id}`);
+        await waitForAvatar();
+        // World snapshots must remain independent of PostgreSQL after authentication.
+        const withoutSql = { ...world, sql: undefined } as unknown as Stores;
+        const current = await actions.getPlayer(withoutSql, actor);
         assert.equal(current.player.avatarUrl, avatarUrl);
-        const view = await actions.getNearbyWorld(world, actor, 8);
+        const view = await actions.getNearbyWorld(withoutSql, actor, 8);
         assert.equal(
           view.tiles.find((tile: any) => tile.player?.id === actor.id).player.avatarUrl,
           avatarUrl,
@@ -1202,8 +1223,9 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
         const downloaded = await fetch(base + avatarUrl);
         assert.equal(downloaded.status, 200);
         assert.equal(downloaded.headers.get('content-type'), 'image/webp');
-        assert.match(downloaded.headers.get('cache-control')!, /immutable/);
-        const metadata = await sharp(Buffer.from(await downloaded.arrayBuffer())).metadata();
+        assert.equal(downloaded.headers.get('cache-control'), 'no-store');
+        const firstImage = Buffer.from(await downloaded.arrayBuffer());
+        const metadata = await sharp(firstImage).metadata();
         assert.equal(metadata.width, 256);
         assert.equal(metadata.height, 256);
         const key = avatarUrl.slice('/avatars/'.length);
@@ -1234,14 +1256,34 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
           401,
         );
         assert.equal((await actions.getPlayer(world, actor)).player.avatarUrl, avatarUrl);
-        const replaced = await fetch(`${base}/avatar`, { method: 'POST', headers, body: image });
+        messages.length = 0;
+        const replacement = await sharp({
+          create: { width: 64, height: 48, channels: 3, background: '#ff0000' },
+        })
+          .png()
+          .toBuffer();
+        const replaced = await fetch(`${base}/avatar`, {
+          method: 'POST',
+          headers,
+          body: replacement,
+        });
         assert.equal(replaced.status, 200);
         const next = (await replaced.json()) as { avatarUrl: string };
-        assert.notEqual(next.avatarUrl, avatarUrl);
+        assert.equal(next.avatarUrl, avatarUrl);
         assert.equal((await actions.getPlayer(world, actor)).player.avatarUrl, next.avatarUrl);
+        await waitForAvatar();
+        const refreshed = await fetch(base + avatarUrl);
+        assert.notDeepEqual(Buffer.from(await refreshed.arrayBuffer()), firstImage);
+        const objects = await storage.client.send(
+          new ListObjectsV2Command({ Bucket: storage.bucket }),
+        );
+        assert.deepEqual(
+          objects.Contents?.map(({ Key }) => Key),
+          [actor.id],
+        );
       } finally {
+        ws?.terminate();
         if (api.listening) await new Promise<void>((resolve) => api.close(() => resolve()));
-        await sql!.query('UPDATE players SET avatar_key=NULL WHERE id=$1', [actor.id]);
         const objects = await storage.client.send(
           new ListObjectsV2Command({ Bucket: storage.bucket }),
         );

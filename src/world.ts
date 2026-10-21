@@ -86,7 +86,7 @@ export async function createSession(stores: Stores, id: string, name = '') {
 }
 export async function getPlayer(stores: Stores, actor: Actor) {
   const result = await queryWorld(stores, actor, { type: 'me' });
-  await decoratePlayers(stores, [result.player]);
+  decoratePlayers([result.player]);
   return result;
 }
 export async function getNearbyWorld(stores: Stores, actor: Actor, radius: number) {
@@ -94,10 +94,7 @@ export async function getNearbyWorld(stores: Stores, actor: Actor, radius: numbe
     type: 'view',
     radius: viewRadiusSchema.parse(radius),
   });
-  await decoratePlayers(
-    stores,
-    result.tiles.flatMap((tile: any) => (tile.player ? [tile.player] : [])),
-  );
+  decoratePlayers(result.tiles.flatMap((tile: any) => (tile.player ? [tile.player] : [])));
   return result;
 }
 export function replenishFood(stores: Stores, now = Math.floor(Date.now() / 1000)) {

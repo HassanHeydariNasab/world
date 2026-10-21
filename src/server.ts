@@ -102,13 +102,12 @@ export function createHealthServer(
         res.json(await uploadAvatar(stores, actor(req), req.body));
       },
     );
-    app.get('/avatars/:playerId/:version', async (req: Request, res: Response) => {
-      const body = await readAvatar(stores.avatars, `${req.params.playerId}/${req.params.version}`);
+    app.get('/avatars/:playerId', async (req: Request, res: Response) => {
+      const body = await readAvatar(stores.avatars, String(req.params.playerId));
       res
         .set({
           'Content-Type': 'image/webp',
           'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'public, max-age=31536000, immutable',
         })
         .send(body);
     });

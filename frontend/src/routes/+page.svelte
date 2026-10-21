@@ -52,6 +52,7 @@
   let editorOpen = $state(false);
   let deleteConfirm = $state(false);
   let avatarInput = $state<HTMLInputElement>();
+  let avatarRefresh = $state<Record<string, number>>({});
   let connection: WorldConnection | undefined;
   let previousPosition: Position | undefined;
   $effect(() => {
@@ -92,8 +93,6 @@
       });
       const result = await response.json();
       if (!response.ok) throw new RequestError(response.status, result.error, result.uncertain);
-      if (current)
-        current = { ...current, player: { ...current.player, avatarUrl: result.avatarUrl } };
     } catch (cause) {
       showError(cause);
     } finally {
@@ -116,6 +115,9 @@
     const url = serverUrl('/socket');
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     connection = new WorldConnection(url.href, {
+      avatar(playerId) {
+        avatarRefresh[playerId] = (avatarRefresh[playerId] ?? 0) + 1;
+      },
       state(next, nearby) {
         if (!current) rename = next.player.name;
         current = next;
@@ -357,6 +359,7 @@
       <div class="play-layout">
         <section class="terrain" aria-label="World map">
           {#if view}<WorldMap
+              {avatarRefresh}
               player={current.player}
               {view}
               {selected}
@@ -529,7 +532,12 @@
                 </div>{/each}
             </section>{/if}
           <div class="avatar-profile">
-            <span class="avatar-preview"><Avatar url={current.player.avatarUrl} /></span>
+            <span class="avatar-preview"
+              ><Avatar
+                url={current.player.avatarUrl}
+                refresh={avatarRefresh[current.player.id]}
+              /></span
+            >
             <button
               aria-label="Upload avatar"
               title="Upload avatar"
