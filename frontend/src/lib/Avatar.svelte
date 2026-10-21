@@ -14,10 +14,12 @@
   });
 </script>
 
-{#key refresh}
-  {#if url && !failed}<img src={serverUrl(url).href} alt="" onerror={() => (failed = true)} />
-  {:else if dead}<X aria-hidden="true" />{:else}<UserRound aria-hidden="true" />{/if}
-{/key}
+{#if url && !failed}<img
+    src={serverUrl(`${url}?refresh=${refresh}`).href}
+    alt=""
+    onerror={() => (failed = true)}
+  />
+{:else if dead}<X aria-hidden="true" />{:else}<UserRound aria-hidden="true" />{/if}
 
 <style>
   img {
