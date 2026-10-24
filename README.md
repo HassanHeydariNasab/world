@@ -99,6 +99,11 @@ Production runs the standard Node adapter's `frontend/build/index.js`. Serve bot
 
 The frontend shares the root npm lockfile. `npm run check` includes frontend checks; builds are separate.
 
+The Rule book and Role book are available on the entry/authentication pages and in the world.
+They open in place without leaving the game or discarding document drafts. The rule book
+explains movement, food, documents, trade, combat, death, and absence; the role book suggests
+player-created professions and institutions that use those same mechanics.
+
 ### WebSocket protocol
 
 Browsers connect directly to the world server's `/socket` with its HTTP-only session cookie and an allowed Origin. A missing or expired cookie closes with code 4001 so the interface shows sign-in. Headless clients connect with `X-Player-Id` and `Authorization: Bearer ...` headers. The server authenticates before sending `{type:"state",current:{player,documents,foodCapacity},view:{tiles,bounds}}` and pushes further changed snapshots. Only public Player fields and local ground metadata are included.

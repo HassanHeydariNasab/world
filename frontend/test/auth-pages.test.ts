@@ -8,6 +8,7 @@ test('entry, login and signup render separate pages with working route links', a
   const vite = await createServer({
     root: fileURLToPath(new URL('..', import.meta.url)),
     configFile: false,
+    cacheDir: 'node_modules/.vite/auth-pages-test',
     plugins: [
       {
         name: 'test-navigation',
@@ -26,6 +27,19 @@ test('entry, login and signup render separate pages with working route links', a
   });
   try {
     const { render } = await vite.ssrLoadModule('svelte/server');
+    const { default: EntryLayout } = await vite.ssrLoadModule('/src/routes/(entry)/+layout.svelte');
+    const { body: entry } = render(EntryLayout, { props: { children: () => {} } });
+    const { default: WorldPage } = await vite.ssrLoadModule('/src/routes/world/+page.svelte');
+    const { body: world } = render(WorldPage);
+    for (const html of [entry, world]) {
+      assert.match(html, /<nav[^>]+aria-label="World guides"/);
+      assert.match(html, /<dialog[^>]+aria-labelledby="rule-book-title"/);
+      assert.match(html, /<dialog[^>]+aria-labelledby="role-book-title"/);
+      assert.match(html, /aria-label="Close rule book"/);
+      assert.match(html, /aria-label="Close role book"/);
+      assert.match(html, /Each successful move costs 1 health/);
+      assert.match(html, /no special engine authority/);
+    }
     for (const route of ['', 'login/', 'signup/']) {
       const { default: Page } = await vite.ssrLoadModule(
         `/src/routes/(entry)/${route}+page.svelte`,

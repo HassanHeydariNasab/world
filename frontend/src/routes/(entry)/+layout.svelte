@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { Globe } from '@lucide/svelte';
+  import GuideBooks from '../../lib/GuideBooks.svelte';
   import { serverUrl } from '../../lib/world.ts';
 
   let { children } = $props();
@@ -25,5 +26,6 @@
       <Globe size={24} strokeWidth={1.6} />world<span>.</span>
     </a>
   </header>
+  <GuideBooks />
   {@render children()}
 </div>

@@ -20,6 +20,7 @@
   } from '@lucide/svelte';
   import Avatar from '../../lib/Avatar.svelte';
   import WorldMap from '../../lib/WorldMap.svelte';
+  import GuideBooks from '../../lib/GuideBooks.svelte';
   import { WorldConnection } from '../../lib/connection.ts';
   import {
     distance,
@@ -160,7 +161,9 @@
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
-      (event.target as HTMLElement).closest('input, textarea, select, [contenteditable="true"]')
+      (event.target as HTMLElement).closest(
+        'dialog, input, textarea, select, [contenteditable="true"]',
+      )
     )
       return;
     const directions: Record<string, [number, number]> = {
@@ -274,6 +277,7 @@
         >
       </div>{/if}
   </header>
+  <GuideBooks />
   {#if booting}<main class="connecting" aria-busy="true">Connecting…</main>
   {:else if !current}
     <main class="play entry">
