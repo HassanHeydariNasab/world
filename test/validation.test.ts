@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { movePlayer, eatFood, createDocument } from '../src/world.ts';
+import { movePlayer, eatFood, createDocument, changeTileColor } from '../src/world.ts';
 import type { Stores } from '../src/stores.ts';
 import {
   integerSchema,
@@ -16,6 +16,7 @@ import {
   documentContentSchema,
   signupInputSchema,
   loginInputSchema,
+  tileColorInputSchema,
 } from '../src/validation.ts';
 
 test('signup and login accept any nonempty password within the bcrypt byte limit', () => {
@@ -68,6 +69,24 @@ test('named mutations reject forged state, noncardinal moves and imprecise integ
   assert.throws(() => integerSchema.parse(Number.MAX_SAFE_INTEGER + 1));
   assert.throws(() => textSchema.parse('\ud800'));
   assert.throws(() => textSchema.parse('a\0b'));
+});
+
+test('tile colors accept six hex digits and reject forged tile targets', () => {
+  const from = { x: -1, y: 0 };
+  assert.deepEqual(tileColorInputSchema.parse({ from, color: '#AbCdEf' }), {
+    from,
+    color: '#abcdef',
+  });
+  const stores = {} as Stores;
+  const actor = { id: randomUUID(), token: 'private' };
+  for (const color of ['red', '#abc', '#12345678', '#12345g', '#123456\n', '', null, 123])
+    assert.throws(() => changeTileColor(stores, actor, { from, color }));
+  for (const input of [
+    { color: '#123456' },
+    { from, color: '#123456', position: { x: 2, y: 0 } },
+    { from: { x: 0.5, y: 0 }, color: '#123456' },
+  ])
+    assert.throws(() => changeTileColor(stores, actor, input));
 });
 
 test('Zod schemas keep strict shapes, safe integer limits and normalized UUIDs', () => {

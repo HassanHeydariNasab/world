@@ -221,6 +221,81 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
   const rejects = (promise: Promise<unknown>, code: string) =>
     assert.rejects(promise, (error: unknown) => error instanceof ApiError && error.code === code);
   await t.test(
+    'tile color changes only the occupied tile and survives item transfers',
+    async () => {
+      const a = await fixture(),
+        b = await fixture();
+      const x = arena;
+      arena += 100;
+      const from = { x, y: 0 };
+      await place(a, x, 0, 90, 5);
+      await place(b, x - 1, 0);
+      const api = createHealthServer(async () => {}, world);
+      api.listen(0, '127.0.0.1');
+      await once(api, 'listening');
+      const url = `http://127.0.0.1:${(api.address() as { port: number }).port}/tile-color`;
+      function paint(body: unknown, token = a.token) {
+        return fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            'x-player-id': a.id,
+          },
+          body: JSON.stringify(body),
+        });
+      }
+      try {
+        const before = await snapshot();
+        assert.equal((await paint({ from, color: '#abcdef' }, 'f'.repeat(64))).status, 401);
+        assert.equal((await paint({ from, color: 'red' })).status, 400);
+        const stale = await paint({ from: { x: x - 1, y: 0 }, color: '#abcdef' });
+        assert.equal(stale.status, 409);
+        assert.deepEqual(await stale.json(), { error: 'stale_position' });
+        assert.deepEqual(await snapshot(), before);
+        assert.equal((await paint({ from, color: '#AbCdEf' })).status, 200);
+        assert.equal((await actions.getPlayer(world, a)).player.health, 90);
+        assert.equal((await actions.getPlayer(world, a)).player.food, 5);
+        await actions.movePlayer(world, a, { from, dx: 1, dy: 0 });
+        assert.deepEqual(await store.hGetAll(`g:${x},0`), { color: '#abcdef' });
+        const view = await actions.getNearbyWorld(world, a, 2);
+        assert.deepEqual(
+          view.tiles.find((tile: any) => tile.position.x === x && tile.position.y === 0),
+          {
+            position: from,
+            color: '#abcdef',
+          },
+        );
+        await rejects(
+          actions.changeTileColor(world, a, { from, color: '#000000' }),
+          'stale_position',
+        );
+        await actions.movePlayer(world, b, { from: { x: x - 1, y: 0 }, dx: 1, dy: 0 });
+        await actions.changeTileColor(world, b, { from, color: '#123456' });
+        const document = await actions.createDocument(world, b, { content: 'painted tile' });
+        await actions.dropDocument(world, b, { id: document.id });
+        await actions.movePlayer(world, b, { from, dx: -1, dy: 0 });
+        await actions.movePlayer(world, a, { from: { x: x + 1, y: 0 }, dx: -1, dy: 0 });
+        assert((await actions.getPlayer(world, a)).documents.includes(document.id));
+        await actions.dropFood(world, a, { amount: 2 });
+        await actions.movePlayer(world, a, { from, dx: 1, dy: 0 });
+        assert.equal(
+          (await actions.movePlayer(world, a, { from: { x: x + 1, y: 0 }, dx: -1, dy: 0 }))
+            .collected,
+          2,
+        );
+        assert.equal(await store.hGet(`g:${x},0`, 'color'), '#123456');
+        await auditWorld(sql!, store);
+        await store.hSet(`g:${x},0`, 'color', 'invalid');
+        await assert.rejects(auditWorld(sql!, store));
+        await rejects(actions.getNearbyWorld(world, a, 2), 'invalid_state');
+        await store.hSet(`g:${x},0`, 'color', '#123456');
+      } finally {
+        await new Promise<void>((resolve) => api.close(() => resolve()));
+      }
+    },
+  );
+  await t.test(
     'spawn uses SQL identities, remote separation, food and session replacement',
     async () => {
       const a = await fixture('Alice'),
@@ -1361,6 +1436,19 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
         assert(!JSON.stringify(initial).includes('token'));
         assert(!JSON.stringify(initial).includes(far.id));
         assert.equal(
+          (await first.command('tile-color', { from: { x, y: x }, color: '#ed34ab' })).error,
+          undefined,
+        );
+        for (const client of [first, second])
+          await client.waitFor(
+            (message) =>
+              message.type === 'state' &&
+              message.view.tiles.some(
+                (tile: any) =>
+                  tile.position.x === x && tile.position.y === x && tile.color === '#ed34ab',
+              ),
+          );
+        assert.equal(
           (await second.command('rename', { name: 'Renamed neighbor' })).error,
           undefined,
         );
@@ -1681,12 +1769,49 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       assert.equal((await actions.replenishFood(world, now)).generated, 0);
     },
   );
+  await t.test('color-only tiles remain available for food generation', async () => {
+    const isolated = createClient({
+      database: 6,
+      socket: { path: socket, reconnectStrategy: false },
+    });
+    isolated.on('error', () => {});
+    await isolated.connect();
+    const model = { sql: sql!, valkey: isolated };
+    try {
+      await isolated.hSet('meta', {
+        ...(await store.hGetAll('meta')),
+        players: '0',
+        sumX: '0',
+        sumY: '0',
+        minX: '0',
+        maxX: '4',
+        minY: '0',
+        maxY: '4',
+        totalFood: '0',
+      });
+      const painted = isolated.multi();
+      for (let x = 0; x < 5; x++)
+        for (let y = 0; y < 5; y++) painted.hSet(`g:${x},${y}`, 'color', '#abcdef');
+      await painted.exec();
+      const result = await actions.plantFarms(model);
+      assert(result.foodTiles >= 5);
+      assert.equal((await isolated.keys('g:*')).length, 25);
+      for (const key of await isolated.keys('g:*'))
+        assert.equal(await isolated.hGet(key, 'color'), '#abcdef');
+      await auditWorld(sql!, isolated);
+    } finally {
+      await isolated.flushDb();
+      isolated.destroy();
+    }
+  });
   await t.test(
     'SIGKILL and AOF recovery preserve acknowledged Players, token, food, inventory and SQL references',
     async () => {
       const a = await fixture();
       const document = await actions.createDocument(world, a, { content: 'persistent سند' });
       const before = await actions.getPlayer(world, a);
+      await actions.changeTileColor(world, a, { from: before.player.position, color: '#123abc' });
+      const nearby = await actions.getNearbyWorld(world, a, 1);
       client!.destroy();
       const crashed = once(processStore!, 'exit');
       processStore!.kill('SIGKILL');
@@ -1702,6 +1827,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       world = { sql: sql!, valkey: client };
       await actions.initializeWorld(world);
       assert.deepEqual(await actions.getPlayer(world, a), before);
+      assert.deepEqual(await actions.getNearbyWorld(world, a, 1), nearby);
       assert.equal(
         (await actions.readDocument(world, a, { id: document.id })).content,
         'persistent سند',
@@ -1794,6 +1920,10 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       const registered = await signup(world, credentials);
       const a = { id: registered.playerId, token: registered.token };
       const document = await actions.createDocument(world, a, { content: 'backup سند' });
+      await actions.changeTileColor(world, a, {
+        from: (await actions.getPlayer(world, a)).player.position,
+        color: '#456def',
+      });
       await store.hSet('meta', 'maintenance', 'test-fence');
       try {
         await rejects(actions.renamePlayer(world, a, { name: 'blocked' }), 'maintenance');
@@ -1847,6 +1977,10 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
         const restored = { sql: targetSql, valkey: targetStore };
         await actions.initializeWorld(restored);
         assert.deepEqual(await actions.getPlayer(restored, a), await actions.getPlayer(world, a));
+        assert.deepEqual(
+          await actions.getNearbyWorld(restored, a, 1),
+          await actions.getNearbyWorld(world, a, 1),
+        );
         assert.equal(
           (await actions.readDocument(restored, a, { id: document.id })).content,
           'backup سند',

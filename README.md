@@ -78,6 +78,8 @@ npm run dev:web
 
 Open [the entry page](http://127.0.0.1:5173). The `/signup` and `/login` pages open `/world` after authentication. Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents and renaming use the existing authoritative world functions. Death drops carried food and documents, then automatically respawns the same Player at 100 health with empty inventory, even with the client closed. No respawn button or command is needed.
 
+Use **Tile color** below the map to paint the tile you are standing on. Colors remain on the ground after you leave and update live for nearby players. Any player standing on a painted tile can recolor it. Painting costs no health or food and does not affect items, movement, spawning or food generation.
+
 The browser connects directly to the world server for authentication, WebSockets and avatar media. SvelteKit serves the interface and has no API routes or WebSocket proxy. `VITE_WORLD_SERVER_URL` defaults to `http://127.0.0.1:3000`; set it in `frontend/.env` before building to change the public server address. Set `FRONTEND_ORIGIN` on the world server to the frontend's exact origin (default `http://127.0.0.1:5173`); the server allows credentialed CORS and WebSocket upgrades only from that browser origin. Headless clients continue to use their existing authorization headers.
 
 For Compose, set `VITE_WORLD_SERVER_URL` in the root `.env` to the API address reachable by the browser, then run `docker compose up -d --build --wait`. This build argument is public and must contain no secrets. Both images exclude local environment files and run as the non-root `node` user. The backend connects to PostgreSQL, Valkey and RustFS by their Compose service names; browser requests use the published API address.
@@ -150,6 +152,7 @@ POST bodies contain the fields below, without a `type` field. The CLI still acce
 | `POST /drop-food`        | Positive integer `amount`; drops only what fits                  | `dropFood`       |
 | `POST /attack`           | Adjacent living `targetId`; both participants lose one health    | `attack`         |
 | `POST /rename`           | Arbitrary `name`                                                 | `rename`         |
+| `POST /tile-color`       | Expected current `from:{x,y}`, `color` as `#RRGGBB`              | `tileColor`      |
 | `POST /auth/logout`      | `{}`                                                             | `logout`         |
 | `POST /documents/create` | `content`: empty text through 4 MiB of UTF-8                     | `documentCreate` |
 | `POST /documents/read`   | Carried document `id`                                            | `documentRead`   |

@@ -32,6 +32,7 @@ const routes: Record<string, string> = {
   dropFood: '/drop-food',
   attack: '/attack',
   rename: '/rename',
+  tileColor: '/tile-color',
   logout: '/auth/logout',
   documentCreate: '/documents/create',
   documentRead: '/documents/read',

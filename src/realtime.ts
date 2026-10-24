@@ -14,6 +14,7 @@ const commands = {
   'drop-food': world.dropFood,
   attack: world.attackPlayer,
   rename: world.renamePlayer,
+  'tile-color': world.changeTileColor,
   'auth/logout': (stores: Stores, actor: Actor, body: unknown) => {
     emptyInputSchema.parse(body);
     return world.logout(stores, actor);

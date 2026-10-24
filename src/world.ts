@@ -11,6 +11,7 @@ import {
   foodInputSchema,
   attackInputSchema,
   renameInputSchema,
+  tileColorInputSchema,
   createDocumentInputSchema,
   documentInputSchema,
   editDocumentInputSchema,
@@ -125,6 +126,10 @@ export function attackPlayer(stores: Stores, actor: Actor, value: unknown) {
 export function renamePlayer(stores: Stores, actor: Actor, value: unknown) {
   const input = renameInputSchema.parse(value);
   return mutateWorld(stores, actor, { type: 'rename', ...input });
+}
+export function changeTileColor(stores: Stores, actor: Actor, value: unknown) {
+  const input = tileColorInputSchema.parse(value);
+  return mutateWorld(stores, actor, { type: 'tileColor', ...input });
 }
 export function logout(stores: Stores, actor: Actor) {
   return mutateWorld(stores, actor, { type: 'logout' });

@@ -18,6 +18,7 @@ import {
   dropFood,
   attackPlayer,
   renamePlayer,
+  changeTileColor,
   logout,
   createDocument,
   readDocument,
@@ -183,6 +184,9 @@ export function createHealthServer(
     });
     app.post('/rename', json(), async (req: Request, res: Response) => {
       res.json(await renamePlayer(stores, actor(req), req.body));
+    });
+    app.post('/tile-color', json(), async (req: Request, res: Response) => {
+      res.json(await changeTileColor(stores, actor(req), req.body));
     });
     app.post('/auth/logout', json(), async (req: Request, res: Response) => {
       emptyInputSchema.parse(req.body);

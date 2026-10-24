@@ -5,6 +5,7 @@ export type Player = Omit<StoredPlayer, 'token'> & { avatarUrl: string | null };
 export type PlayerState = { player: Player; documents: string[]; foodCapacity: number };
 export type Tile = {
   position: Position;
+  color?: string;
   player?: Player;
   item?: { food: number };
   documentId?: string;

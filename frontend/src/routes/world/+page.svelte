@@ -99,6 +99,11 @@
   let locked = $derived(busy || !connected);
   let alive = $derived(!!current && current.player.health > 0);
   let dirty = $derived(editorOpen && draft !== (paper?.content ?? ''));
+  let currentTile = $derived(
+    view?.tiles.find(
+      (tile) => current && positionKey(tile.position) === positionKey(current.player.position),
+    ),
+  );
   let selectedTile = $derived(
     view?.tiles.find((tile) => selected && positionKey(tile.position) === positionKey(selected)),
   );
@@ -315,6 +320,20 @@
               onselect={(position) => (selected = position)}
               onmove={move}
             />{/if}
+          <label class="tile-color">
+            Tile color
+            <input
+              type="color"
+              value={currentTile?.color ?? '#ced9ed'}
+              disabled={locked || !alive}
+              onchange={(event) =>
+                current &&
+                act('tile-color', {
+                  from: { ...current.player.position },
+                  color: event.currentTarget.value,
+                })}
+            />
+          </label>
           {#if selected}<div class="tile-detail">
               <span class="coordinates">{selected.x}, {selected.y}</span><span
                 >{[

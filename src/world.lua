@@ -61,7 +61,8 @@ local function coord(x, y) return str(x) .. ',' .. str(y) end
 local meta, cap, groundCap, rng
 local function ground(x, y)
     local value = h('g:' .. coord(x, y))
-    for k in pairs(value) do if k ~= 'playerId' and k ~= 'food' and k ~= 'contentId' then fail('invalid_state') end end
+    for k in pairs(value) do if k ~= 'playerId' and k ~= 'food' and k ~= 'contentId' and k ~= 'color' then fail('invalid_state') end end
+    if value.color and not string.match(value.color, '^#%x%x%x%x%x%x$') then fail('invalid_state') end
     if value.food then int(value.food, 1, groundCap) end
     if value.food and value.contentId then fail('invalid_state') end
     return value
@@ -112,7 +113,10 @@ local function sizeForPlayers()
     local lo = -math.floor(side / 2)
     expand(lo, lo); expand(lo + side - 1, lo + side - 1)
 end
-local function empty(x, y) return next(ground(x, y)) == nil end
+local function empty(x, y)
+    local g = ground(x, y)
+    return not g.playerId and not g.food and not g.contentId
+end
 local function separated(x, y)
     for dx = -9, 9 do
         for dy = -(9 - math.abs(dx)), 9 - math.abs(dx) do
@@ -344,6 +348,7 @@ local function run()
                 local g = ground(x, y)
                 if next(g) then
                     local tile = { position = { x = x, y = y } }
+                    if g.color then tile.color = g.color end
                     if g.playerId then tile.player = publicPlayer(g.playerId) end
                     if g.food then
                         tile.item = {
@@ -418,6 +423,10 @@ local function run()
         result.target = publicPlayer(a.targetId)
     elseif a.type == 'rename' then
         p.name = a.name
+    elseif a.type == 'tileColor' then
+        local x, y = int(p.x), int(p.y)
+        if a.from.x ~= x or a.from.y ~= y then fail('stale_position') end
+        ground(x, y).color = a.color
     elseif a.type == 'documentCreate' then
         if members('pd:' .. id)[a.newId] then fail('already_exists') end
         members('pd:' .. id)[a.newId] = true

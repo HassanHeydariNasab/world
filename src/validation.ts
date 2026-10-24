@@ -62,6 +62,15 @@ export const moveInputSchema = z
 export const foodInputSchema = z.strictObject({ amount: integerSchema.min(1) });
 export const attackInputSchema = z.strictObject({ targetId: uuidSchema });
 export const renameInputSchema = z.strictObject({ name: textSchema });
+export const tileColorSchema = z
+  .string()
+  .length(7)
+  .regex(/^#[0-9a-fA-F]{6}$/)
+  .toLowerCase();
+export const tileColorInputSchema = z.strictObject({
+  from: positionSchema,
+  color: tileColorSchema,
+});
 export const createDocumentInputSchema = z.strictObject({ content: documentContentSchema });
 export const documentInputSchema = z.strictObject({ id: uuidSchema });
 export const editDocumentInputSchema = documentInputSchema.extend({

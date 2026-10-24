@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import type { DataSource } from 'typeorm';
 import { RESP_TYPES } from 'redis';
-import { integerSchema, uuidSchema, playerSchema } from './validation.ts';
+import { integerSchema, uuidSchema, playerSchema, tileColorSchema } from './validation.ts';
 import { documentMigrationFence } from '../migrations/1792454400001-MergeDocuments.ts';
 import type { Valkey } from './stores.ts';
 
@@ -120,7 +120,12 @@ export async function auditWorld(sql: Pick<DataSource, 'query'>, client: Valkey)
         );
         const g = await client.hGetAll(key);
         assert(Object.keys(g).length > 0);
-        assert(Object.keys(g).every((field) => ['food', 'contentId', 'playerId'].includes(field)));
+        assert(
+          Object.keys(g).every((field) =>
+            ['food', 'contentId', 'playerId', 'color'].includes(field),
+          ),
+        );
+        if (g.color !== undefined) tileColorSchema.parse(g.color);
         assert(!(g.food && g.contentId));
         if (g.food) food += groundFoodSchema.parse(Number(g.food));
         if (g.playerId) {

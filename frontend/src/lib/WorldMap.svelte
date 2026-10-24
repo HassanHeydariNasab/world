@@ -44,6 +44,7 @@
     <button
       type="button"
       class="tile"
+      style:background-color={tile?.color}
       class:own
       class:outside
       class:adjacent
@@ -160,6 +161,10 @@
     width: 100%;
     height: 100%;
     stroke-width: 2.4;
+  }
+  .food :global(svg) {
+    filter: drop-shadow(1px 0 0 #fff) drop-shadow(-1px 0 0 #fff) drop-shadow(0 1px 0 #fff)
+      drop-shadow(0 -1px 0 #fff);
   }
   .tile:has(.person) .food,
   .tile:has(.person) .paper {
