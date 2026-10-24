@@ -904,7 +904,7 @@ test('isolated headless world acceptance and failure checks', { timeout: 120000 
       const base = `http://127.0.0.1:${address.port}`;
       const credentials = {
         email: `${randomUUID()}@example.invalid`,
-        password: 'test password long enough',
+        password: 'short',
         name: 'Alice',
       };
       async function post(path: string, data: unknown, headers: Record<string, string> = {}) {

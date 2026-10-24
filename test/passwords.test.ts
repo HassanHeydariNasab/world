@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dummyHash, hashPassword, verifyPassword } from '../src/passwords.ts';
 
+test('short passwords can be hashed and verified without trimming or strength rules', async () => {
+  for (const password of ['a', ' ', '🔑']) {
+    const hash = await hashPassword(password);
+    assert.equal(await verifyPassword(password, hash), true);
+    assert.equal(await verifyPassword(password + 'x', hash), false);
+  }
+});
+
 test('salted bcrypt hashes reject altered passwords, oversized input and unsafe encodings', async () => {
   const password = 'correct horse سند battery';
   const first = await hashPassword(password),

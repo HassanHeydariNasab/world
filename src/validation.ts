@@ -70,7 +70,7 @@ export const editDocumentInputSchema = documentInputSchema.extend({
 
 // bcrypt accepts only the first 72 bytes; reject longer inputs instead of truncating them.
 export const bcryptInputSchema = textSchema.refine((value) => Buffer.byteLength(value) <= 72);
-export const passwordSchema = bcryptInputSchema.min(12);
+export const passwordSchema = bcryptInputSchema.min(1);
 const emailSchema = z.email();
 export const loginInputSchema = z.strictObject({ email: emailSchema, password: passwordSchema });
 export const signupInputSchema = loginInputSchema.extend({

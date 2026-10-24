@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { beforeNavigate, goto } from '$app/navigation';
   import {
     Globe,
     ImagePlus,
@@ -17,13 +18,12 @@
     UserRound,
     X,
   } from '@lucide/svelte';
-  import Avatar from '../lib/Avatar.svelte';
-  import WorldMap from '../lib/WorldMap.svelte';
-  import { WorldConnection } from '../lib/connection.ts';
+  import Avatar from '../../lib/Avatar.svelte';
+  import WorldMap from '../../lib/WorldMap.svelte';
+  import { WorldConnection } from '../../lib/connection.ts';
   import {
     distance,
     positionKey,
-    request,
     serverUrl,
     RequestError,
     errorMessage,
@@ -31,8 +31,7 @@
     type View,
     type Paper,
     type Position,
-  } from '../lib/world.ts';
-  import '../app.css';
+  } from '../../lib/world.ts';
 
   let current = $state<PlayerState | null>(null);
   let view = $state<View | null>(null);
@@ -40,10 +39,6 @@
   let busy = $state(false);
   let connected = $state(false);
   let error = $state('');
-  let signup = $state(false);
-  let email = $state('');
-  let password = $state('');
-  let name = $state('');
   let rename = $state('');
   let amount = $state(10);
   let selected = $state<Position | null>(null);
@@ -132,35 +127,12 @@
         current = null;
         view = null;
         booting = false;
+        if (!dirty) void goto('/', { replaceState: true });
       },
     });
   }
   function showError(cause: unknown) {
     error = errorMessage(cause);
-  }
-  async function authenticate(event: SubmitEvent) {
-    event.preventDefault();
-    if (busy) return;
-    if (new TextEncoder().encode(password).length > 72) {
-      error = 'Password must be at most 72 UTF-8 bytes.';
-      return;
-    }
-    busy = true;
-    error = '';
-    try {
-      await request(signup ? 'auth/signup' : 'auth/login', {
-        email: email.trim().toLowerCase(),
-        password,
-        ...(signup ? { name } : {}),
-      });
-      password = '';
-      booting = true;
-      connect();
-    } catch (cause) {
-      showError(cause);
-    } finally {
-      busy = false;
-    }
   }
   async function act(path: string, body: unknown): Promise<Record<string, any> | undefined> {
     if (locked || !connection) return;
@@ -259,6 +231,7 @@
       editorOpen = false;
       draft = '';
       error = '';
+      await goto('/');
     }
   }
   function beforeUnload(event: BeforeUnloadEvent) {
@@ -267,15 +240,16 @@
       event.returnValue = '';
     }
   }
+  beforeNavigate(({ willUnload, cancel }) => {
+    if (!willUnload && dirty && !window.confirm('Discard unsaved text and leave?')) cancel();
+  });
   onMount(() => {
     connect();
     return () => connection?.close();
   });
 </script>
 
-<svelte:head
-  ><title>World</title><meta name="description" content="A shared persistent world." /></svelte:head
->
+<svelte:head><title>World</title></svelte:head>
 <svelte:window onkeydown={keydown} onbeforeunload={beforeUnload} />
 
 <div class="shell">
@@ -302,45 +276,15 @@
   </header>
   {#if booting}<main class="connecting" aria-busy="true">Connecting…</main>
   {:else if !current}
-    <main class="entry-form">
-      <h1>{signup ? 'Create a player' : 'Sign in'}</h1>
-      <form onsubmit={authenticate}>
-        {#if signup}<label
-            >Name<input name="name" bind:value={name} autocomplete="nickname" /></label
-          >{/if}
-        <label
-          >Email<input
-            name="email"
-            type="email"
-            bind:value={email}
-            autocomplete="email"
-            required
-          /></label
-        >
-        <label
-          >Password<input
-            name="password"
-            type="password"
-            bind:value={password}
-            autocomplete={signup ? 'new-password' : 'current-password'}
-            minlength="12"
-            required
-          /></label
-        >
-        {#if signup}<p class="muted small">12+ characters, at most 72 UTF-8 bytes.</p>{/if}
-        {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <button class="primary" disabled={busy}
-          >{busy ? 'Connecting…' : signup ? 'Create player' : 'Sign in'}</button
-        >
-      </form>
-      <button
-        class="text-button auth-switch"
-        disabled={busy}
-        onclick={() => {
-          signup = !signup;
-          error = '';
-        }}>{signup ? 'Sign in instead' : 'Create an account'}</button
-      >
+    <main class="play entry">
+      <div class="entry-intro">
+        <h1>Return to World</h1>
+        <p class="muted">Log in to continue with your player.</p>
+      </div>
+      <div class="entry-panel">
+        <a class="button primary" href="/login">Log in</a>
+        <a class="text-button" href="/">Back to entry</a>
+      </div>
       {#if dirty}<details class="recovered">
           <summary>Unsaved document</summary><textarea
             aria-label="Recovered draft"

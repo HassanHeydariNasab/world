@@ -56,7 +56,7 @@ const messages: Record<string, string> = {
   avatars_unavailable: 'Avatar storage is unavailable. Please try again.',
   upload_busy: 'An image upload is already in progress. Please try again.',
   invalid_credentials: 'Email or password is incorrect.',
-  invalid_input: 'Check your input. Passwords need 12 characters and at most 72 UTF-8 bytes.',
+  invalid_input: 'Check your input.',
   email_in_use: 'This email has an account. Sign in to continue.',
   unauthorized: 'Your session ended. Sign in again.',
   occupied: 'Another player occupies that tile.',

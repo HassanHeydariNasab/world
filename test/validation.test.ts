@@ -14,7 +14,20 @@ import {
   createDocumentInputSchema,
   editDocumentInputSchema,
   documentContentSchema,
+  signupInputSchema,
+  loginInputSchema,
 } from '../src/validation.ts';
+
+test('signup and login accept any nonempty password within the bcrypt byte limit', () => {
+  for (const schema of [signupInputSchema, loginInputSchema]) {
+    for (const password of ['a', '1', ' ', '🔑', 'a'.repeat(72), '🌍'.repeat(18)]) {
+      assert.equal(schema.parse({ email: 'player@example.invalid', password }).password, password);
+    }
+    for (const password of ['', null, 123, 'a'.repeat(73), '🌍'.repeat(19), 'a\0b', '\ud800']) {
+      assert.equal(schema.safeParse({ email: 'player@example.invalid', password }).success, false);
+    }
+  }
+});
 
 test('validate canonical Players and the three Item forms, without count limits', () => {
   const id = randomUUID(),

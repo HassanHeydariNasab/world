@@ -76,7 +76,7 @@ npm run dev
 npm run dev:web
 ```
 
-Open [the frontend](http://127.0.0.1:5173). Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents and renaming use the existing authoritative world functions. Death drops carried food and documents, then automatically respawns the same Player at 100 health with empty inventory, even with the client closed. No respawn button or command is needed.
+Open [the entry page](http://127.0.0.1:5173). The `/signup` and `/login` pages open `/world` after authentication. Create an account or sign in, then click an empty adjacent map tile to move. Arrow keys and WASD are also available. Food, combat, documents and renaming use the existing authoritative world functions. Death drops carried food and documents, then automatically respawns the same Player at 100 health with empty inventory, even with the client closed. No respawn button or command is needed.
 
 The browser connects directly to the world server for authentication, WebSockets and avatar media. SvelteKit serves the interface and has no API routes or WebSocket proxy. `VITE_WORLD_SERVER_URL` defaults to `http://127.0.0.1:3000`; set it in `frontend/.env` before building to change the public server address. Set `FRONTEND_ORIGIN` on the world server to the frontend's exact origin (default `http://127.0.0.1:5173`); the server allows credentialed CORS and WebSocket upgrades only from that browser origin. Headless clients continue to use their existing authorization headers.
 
@@ -115,7 +115,7 @@ npm run client -- signup
 npm run client
 ```
 
-Email is trimmed/lowercased and unique ignoring case. Passwords require at least 12 characters and at most 72 UTF-8 bytes. bcrypt uses cost 12 and library-generated salts; oversized passwords are rejected rather than silently truncated. See the [bcrypt byte-limit documentation](https://github.com/kelektiv/node.bcrypt.js#security-issues-and-concerns). At most two password operations run concurrently; excess requests receive 503 rather than queueing. See [password-storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). Signup that loses its response or fails after SQL commit can be recovered through login with the same email/password; login reuses the same Player UUID and body.
+Email is trimmed/lowercased and unique ignoring case. Passwords can be any nonempty value up to 72 UTF-8 bytes, with no strength requirements. bcrypt uses cost 12 and library-generated salts; oversized passwords are rejected rather than silently truncated. See the [bcrypt byte-limit documentation](https://github.com/kelektiv/node.bcrypt.js#security-issues-and-concerns). At most two password operations run concurrently; excess requests receive 503 rather than queueing. See [password-storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). Signup that loses its response or fails after SQL commit can be recovered through login with the same email/password; login reuses the same Player UUID and body.
 
 The client accepts `me`, `view`, or one JSON command per line. Closing it leaves the Player present and attackable. It keeps its token in memory and never prints it.
 
